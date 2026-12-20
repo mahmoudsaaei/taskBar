@@ -90,7 +90,22 @@ use paint::{rgba, usage_row_height};
 pub use status_menu::StatusMenu;
 
 // Logical pixels.
-const HEIGHT: f32 = 28.0;
+/// The bar's default height, in logical pixels.
+const DEFAULT_HEIGHT: u8 = 28;
+/// Default height as `f32`, for the tests.
+#[cfg(test)]
+const HEIGHT: f32 = DEFAULT_HEIGHT as f32;
+static BAR_HEIGHT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(DEFAULT_HEIGHT);
+
+/// Sets the bar's height from the settings, in logical pixels.
+fn set_bar_height(logical: u8) {
+    BAR_HEIGHT.store(logical.clamp(22, 44), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The bar's height now, in logical pixels.
+fn bar_height() -> f32 {
+    f32::from(BAR_HEIGHT.load(std::sync::atomic::Ordering::Relaxed))
+}
 const SIDE_MARGIN: f32 = 14.0;
 const ITEM_GAP: f32 = 16.0;
 /// Left margin and spacing for the system-menu icon before the app's name,
@@ -312,6 +327,13 @@ pub struct MenuBarWidgets {
     pub island_cover_tint: bool,
     /// Media and AI usage popups use the same deep dark surface as the island.
     pub island_dark_popups: bool,
+    /// Height of the bar, in logical pixels.
+    pub bar_height: u8,
+    /// Glass finish on the bar and its strength (0-100).
+    pub glass: bool,
+    pub glass_strength: u8,
+    /// Thin macOS-style status icons.
+    pub mac_icons: bool,
 }
 
 impl Default for MenuBarWidgets {
@@ -344,6 +366,10 @@ impl Default for MenuBarWidgets {
             island_merged: false,
             island_cover_tint: false,
             island_dark_popups: false,
+            bar_height: DEFAULT_HEIGHT,
+            glass: false,
+            glass_strength: 60,
+            mac_icons: false,
         }
     }
 }
@@ -514,7 +540,7 @@ impl Look {
         let natural = self.panel_content_height();
         if self.panel == Some(Island::Usage) {
             let available = (self.screen.bottom - self.screen.top) as f32 / self.scale
-                - HEIGHT
+                - bar_height()
                 - PANEL_GAP
                 - PANEL_SHADOW_MARGIN;
             natural.min(available.max(0.0))

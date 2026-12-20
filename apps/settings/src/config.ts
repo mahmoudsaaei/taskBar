@@ -175,6 +175,12 @@ export interface Config {
   showMinimized: boolean;
   showOtherWorkspaces: boolean;
   windowPreviews: WindowPreviews;
+  /** macOS traffic lights on window preview cards. */
+  windowTrafficLights?: boolean;
+  trafficLightSize?: number;
+  trafficLightSpacing?: number;
+  windowPreviewGlass?: boolean;
+  windowPreviewGlassStrength?: number;
   clickShowsWindows: boolean;
   jumpLists: boolean;
   menuBar: boolean;
@@ -233,6 +239,10 @@ export interface Config {
   menuBarUsagePercent?: boolean;
   /** Size of the items on the right of the menu bar (icon font size). */
   menuBarIconSize?: number;
+  menuBarHeight?: number;
+  menuBarGlass?: boolean;
+  menuBarGlassStrength?: number;
+  menuBarMacIcons?: boolean;
   menuBarIconSpacing?: number;
   menuBarClockFormat?: ClockFormat;
   menuBarClockSize?: number;

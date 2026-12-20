@@ -576,6 +576,20 @@ pub fn multi_window_view_release() {
                     }
                 }
             }
+            Some(MultiWindowAction::Minimize(hwnd)) => {
+                // The yellow light: the window folds into the dock (with the
+                // genie, when it is on) and the picker has nothing left to show.
+                muelle_shell::tracker::request_minimize_window(hwnd);
+                app.close_preview();
+            }
+            Some(MultiWindowAction::ToggleMaximize(hwnd)) => {
+                // The green light: maximize (or restore) and bring it forward.
+                muelle_shell::tracker::request_toggle_maximize_window(hwnd);
+                app.close_preview();
+                if app.windows.iter().any(|window| window.hwnd == hwnd) {
+                    return Ok(app.activating(vec![hwnd]));
+                }
+            }
             None => {}
         }
         Ok(None)

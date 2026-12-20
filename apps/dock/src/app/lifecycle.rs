@@ -67,7 +67,7 @@ use super::{
     events::{on_win_event, wndproc},
     feedback::query_bin_in_background,
     millis,
-    preferences::{load_config, roster_from, save_settings},
+    preferences::{apply_preview_style, load_config, roster_from, save_settings},
     with_app, with_app_then,
 };
 
@@ -275,6 +275,7 @@ pub fn run() -> Result<()> {
         muelle_shell::log::line("inicio: configuración y servicios de Windows");
         muelle_config::migrate_legacy_folder();
         let config = load_config();
+        apply_preview_style(&config);
         strings::set_language(config.language);
         crate::appearance::set(config.appearance);
         crate::appearance::set_menu_bar(config.menu_bar_appearance);

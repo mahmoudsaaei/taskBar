@@ -42,9 +42,10 @@ use crate::{
 
 use super::{
     ACCESSORIES_CHANGED, APPBAR_CALLBACK, AUDIO_CHANGED, AUDIO_TICK_PENDING, BLUETOOTH_CHANGED,
-    HEIGHT, Island, Look, MEDIA_CHANGED, MenuBar, MenuBarWidgets, Mirror, REGISTRY_CHANGED,
+    Island, Look, MEDIA_CHANGED, MenuBar, MenuBarWidgets, Mirror, REGISTRY_CHANGED,
     STATUS_CHANGED, Span, Status, TRAY_CHANGED, TRAY_REGISTRY_CHANGED, USAGE_CHANGED, keyboard,
     window::{ISLAND_HOOK_WINDOW, bar_proc, mirror_proc, set_hit_zones},
+    bar_height, set_bar_height,
 };
 
 impl MenuBar {
@@ -81,6 +82,7 @@ impl MenuBar {
         widgets: MenuBarWidgets,
         mirror: Option<Mirror>,
     ) -> Result<Self> {
+        set_bar_height(widgets.bar_height);
         let primary = mirror.is_none();
         let (class, procedure) = if primary {
             (
@@ -350,7 +352,7 @@ impl MenuBar {
     /// How tall the bar is at `scale`: the strip it keeps at the top of the
     /// primary display unless it hides itself. A side dock starts below it.
     pub fn strip_height(scale: f32) -> i32 {
-        (HEIGHT * scale).round() as i32
+        (bar_height() * scale).round() as i32
     }
 
     pub fn set_visible(&mut self, visible: bool) -> Result<()> {
@@ -845,6 +847,7 @@ impl MenuBar {
         if self.widgets == widgets {
             return Ok(());
         }
+        set_bar_height(widgets.bar_height);
         if !widgets.island_hover_expand {
             self.cancel_island_hover();
         }

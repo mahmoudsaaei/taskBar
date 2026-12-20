@@ -972,6 +972,56 @@ export function App() {
                 />
               </Card>
               <Card>
+                <Row label={t.windowTrafficLights} hint={t.windowTrafficLightsHint}>
+                  <Toggle
+                    label={t.windowTrafficLights}
+                    checked={config.windowTrafficLights ?? true}
+                    onChange={(windowTrafficLights) => update({ windowTrafficLights })}
+                  />
+                </Row>
+                {(config.windowTrafficLights ?? true) ? (
+                  <>
+                    <Row label={t.trafficLightSize}>
+                      <Slider
+                        label={t.trafficLightSize}
+                        value={config.trafficLightSize ?? 12}
+                        min={10}
+                        max={20}
+                        onChange={(trafficLightSize) => update({ trafficLightSize })}
+                      />
+                    </Row>
+                    <Row label={t.trafficLightSpacing}>
+                      <Slider
+                        label={t.trafficLightSpacing}
+                        value={config.trafficLightSpacing ?? 8}
+                        min={4}
+                        max={16}
+                        onChange={(trafficLightSpacing) => update({ trafficLightSpacing })}
+                      />
+                    </Row>
+                  </>
+                ) : null}
+                <Row label={t.windowPreviewGlass}>
+                  <Toggle
+                    label={t.windowPreviewGlass}
+                    checked={config.windowPreviewGlass ?? true}
+                    onChange={(windowPreviewGlass) => update({ windowPreviewGlass })}
+                  />
+                </Row>
+                {(config.windowPreviewGlass ?? true) ? (
+                  <Row label={t.windowPreviewGlassStrength}>
+                    <Slider
+                      label={t.windowPreviewGlassStrength}
+                      value={config.windowPreviewGlassStrength ?? 60}
+                      min={0}
+                      max={100}
+                      unit="%"
+                      onChange={(windowPreviewGlassStrength) => update({ windowPreviewGlassStrength })}
+                    />
+                  </Row>
+                ) : null}
+              </Card>
+              <Card>
                 <Row label={t.clickShowsWindows} hint={t.clickShowsWindowsHint}>
                   <Toggle
                     label={t.clickShowsWindows}
@@ -1071,6 +1121,41 @@ export function App() {
               {config.menuBar ? (
                 <>
                   <Card title={t.menuBarLook}>
+                    <Row label={t.menuBarHeight}>
+                      <Slider
+                        label={t.menuBarHeight}
+                        value={config.menuBarHeight ?? 28}
+                        min={22}
+                        max={44}
+                        onChange={(menuBarHeight) => update({ menuBarHeight })}
+                      />
+                    </Row>
+                    <Row label={t.menuBarGlass}>
+                      <Toggle
+                        label={t.menuBarGlass}
+                        checked={config.menuBarGlass ?? true}
+                        onChange={(menuBarGlass) => update({ menuBarGlass })}
+                      />
+                    </Row>
+                    {(config.menuBarGlass ?? true) ? (
+                      <Row label={t.menuBarGlassStrength}>
+                        <Slider
+                          label={t.menuBarGlassStrength}
+                          value={config.menuBarGlassStrength ?? 60}
+                          min={0}
+                          max={100}
+                          unit="%"
+                          onChange={(menuBarGlassStrength) => update({ menuBarGlassStrength })}
+                        />
+                      </Row>
+                    ) : null}
+                    <Row label={t.menuBarMacIcons} hint={t.menuBarMacIconsHint}>
+                      <Toggle
+                        label={t.menuBarMacIcons}
+                        checked={config.menuBarMacIcons ?? true}
+                        onChange={(menuBarMacIcons) => update({ menuBarMacIcons })}
+                      />
+                    </Row>
                     <Row label={t.menuBarIconSize}>
                       <Slider
                         label={t.menuBarIconSize}

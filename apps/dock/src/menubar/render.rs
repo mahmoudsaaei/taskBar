@@ -19,12 +19,12 @@ use windows_numerics::{Vector2, Vector3};
 
 use crate::{
     appearance,
-    gfx::{Gfx, Ink, LabelBrush},
+    gfx::{Gfx, Ink, LabelBrush, MacSymbol},
     scene::Theme,
 };
 
 use super::{
-    Action, CIRCLE_GAP, CIRCLE_LINE, HEIGHT, HIT_SLOP, ICON_DIP, ICON_MARGIN, ICON_PRESSED_INSET,
+    Action, CIRCLE_GAP, CIRCLE_LINE, HIT_SLOP, ICON_DIP, ICON_MARGIN, ICON_PRESSED_INSET,
     ISLAND_EXPANDED_WIDTH, ITEM_GAP, Island, IslandAction, IslandHit, Look, MONITOR_COLUMN_GAP,
     MONITOR_FONT, MONITOR_TUCK, MenuBar, PANEL_GAP, PANEL_RADIUS, PANEL_SHADOW_MARGIN,
     PLAYER_CARD_WIDTH, SIDE_MARGIN, SQUARES_GAP, Span, animate_scale,
@@ -157,7 +157,7 @@ impl MenuBar {
         let scale = look.scale;
         let px = |logical: f32| (logical * scale).round();
         let screen = look.screen;
-        let (width, height) = ((screen.right - screen.left) as f32, px(HEIGHT));
+        let (width, height) = ((screen.right - screen.left) as f32, px(super::bar_height()));
         let panel_bottom = height + px(PANEL_GAP) + px(look.panel_height());
         let visual_height = if look.panel.is_some() {
             panel_bottom + px(PANEL_SHADOW_MARGIN)
@@ -191,6 +191,20 @@ impl MenuBar {
             })?;
             fill.SetBrush(brush)?;
             layers.InsertAtTop(&fill)?;
+        }
+        if look.widgets.glass {
+            let sheen = gfx.bar_glass_brush(
+                height.round().max(2.0) as u32,
+                f32::from(look.widgets.glass_strength.min(100)) / 100.0,
+                look.light,
+            )?;
+            let gloss = c.CreateSpriteVisual()?;
+            gloss.SetSize(Vector2 {
+                X: width,
+                Y: height,
+            })?;
+            gloss.SetBrush(&sheen)?;
+            layers.InsertAtTop(&gloss)?;
         }
 
         // `lift` raises an item above the middle of the bar.
@@ -335,6 +349,8 @@ impl MenuBar {
         // Neighbouring click zones never overlap.
         let reach = slop.min((gap / 2.0).floor());
         let symbol = |layers: &[(char, f32)]| gfx.glyph_brush(layers, size, ink);
+        let mac = look.widgets.mac_icons;
+        let mac_symbol = |kind: MacSymbol| gfx.mac_symbol_brush(kind, size, ink);
         // The bell, the headphones and the switches fill more of their box
         // than the other glyphs, and a tray bitmap less: evened out.
         let tall = |glyph: char| gfx.glyph_brush(&[(glyph, 1.0)], size * 0.87, ink);
@@ -376,10 +392,20 @@ impl MenuBar {
             }
         }
         if status.buttons.search {
-            items.push((symbol(&[(glyph::SEARCH, 1.0)])?, Action::Search));
+            let icon = if mac {
+                mac_symbol(MacSymbol::Search)?
+            } else {
+                symbol(&[(glyph::SEARCH, 1.0)])?
+            };
+            items.push((icon, Action::Search));
         }
         if status.bluetooth_on {
-            items.push((symbol(&[(glyph::BLUETOOTH, 1.0)])?, Action::Bluetooth));
+            let icon = if mac {
+                mac_symbol(MacSymbol::Bluetooth)?
+            } else {
+                symbol(&[(glyph::BLUETOOTH, 1.0)])?
+            };
+            items.push((icon, Action::Bluetooth));
         }
         // The control center already opens all of quick settings: the network
         // icon goes straight to the list of networks (issue #55).
@@ -401,12 +427,19 @@ impl MenuBar {
             }
         }
         if let Some(volume) = status.volume {
-            let speaker = if volume.muted {
-                glyph::MUTE
+            let icon = if mac {
+                mac_symbol(MacSymbol::Speaker(
+                    (!volume.muted).then_some(volume.level.min(3) as u8),
+                ))?
             } else {
-                glyph::VOLUME[usize::from(volume.level.min(3))]
+                let speaker = if volume.muted {
+                    glyph::MUTE
+                } else {
+                    glyph::VOLUME[usize::from(volume.level.min(3))]
+                };
+                symbol(&[(speaker, 1.0)])?
             };
-            items.push((symbol(&[(speaker, 1.0)])?, Action::Sound));
+            items.push((icon, Action::Sound));
         }
         let mut battery_label = None;
         if let Some(battery) = look.battery {
@@ -454,7 +487,12 @@ impl MenuBar {
         }
         // The notification area (antivirus, OneDrive, apps in the background)
         // lives only in the hidden taskbar; this arrow opens its flyout.
-        items.push((symbol(&[(glyph::HIDDEN_ICONS, 1.0)])?, Action::HiddenIcons));
+        let hidden = if mac {
+            mac_symbol(MacSymbol::Chevron)?
+        } else {
+            symbol(&[(glyph::HIDDEN_ICONS, 1.0)])?
+        };
+        items.push((hidden, Action::HiddenIcons));
         if status.buttons.task_view {
             items.push((symbol(&[(glyph::TASK_VIEW, 1.0)])?, Action::TaskView));
         }

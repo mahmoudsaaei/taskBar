@@ -26,6 +26,18 @@ pub(super) fn explorer_id() -> String {
     ))
 }
 
+/// Gives the window-preview cards opened from now on the look the settings ask
+/// for: traffic lights, their size and spacing, and the glass finish.
+pub(super) fn apply_preview_style(config: &Config) {
+    crate::multi_window_view::set_style(crate::multi_window_view::PreviewStyle {
+        traffic_lights: config.window_traffic_lights,
+        light_size: config.traffic_light_size.clamp(10, 20),
+        light_spacing: config.traffic_light_spacing.clamp(4, 16),
+        glass: config.window_preview_glass,
+        glass_strength: config.window_preview_glass_strength.min(100),
+    });
+}
+
 /// Saved settings or, on first launch, the defaults with the apps pinned to
 /// the Windows taskbar.
 pub(super) fn load_config() -> Config {
@@ -188,6 +200,7 @@ impl App {
         if config == self.config {
             return Ok(());
         }
+        apply_preview_style(&config);
         if config.weather_temperature_unit != self.config.weather_temperature_unit
             || config.weather_style != self.config.weather_style
         {
@@ -422,6 +435,10 @@ impl App {
             island_merged: self.config.menu_bar_island_merged,
             island_cover_tint: self.config.menu_bar_island_cover_tint,
             island_dark_popups: self.config.menu_bar_island_dark_popups,
+            bar_height: self.config.menu_bar_height.clamp(22, 44),
+            glass: self.config.menu_bar_glass,
+            glass_strength: self.config.menu_bar_glass_strength.min(100),
+            mac_icons: self.config.menu_bar_mac_icons,
             // With the weekly limit or without percentages the usage changes
             // width: size it by what it shows, with the usual spaces unless
             // they were set by hand.

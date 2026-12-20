@@ -33,6 +33,7 @@ use windows::{
                 GetClientRect, GetForegroundWindow, GetWindow, GetWindowLongW, GetWindowPlacement,
                 GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
                 IsIconic, IsWindow, IsWindowVisible, IsZoomed, PostMessageW, SC_CLOSE,
+                SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE,
                 SM_CXPADDEDBORDER, SM_CXSIZEFRAME, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE,
                 SWP_NOOWNERZORDER, SWP_NOSIZE, SetWindowPos, WINDOWPLACEMENT, WM_SYSCOMMAND,
                 WPF_RESTORETOMAXIMIZED, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
@@ -1100,6 +1101,41 @@ pub fn request_close_window(hwnd: isize) -> bool {
             Some(hwnd),
             WM_SYSCOMMAND,
             WPARAM(SC_CLOSE as usize),
+            LPARAM(0),
+        )
+        .is_ok()
+    }
+}
+
+/// Asks the window to minimize, as its own minimize button would.
+pub fn request_minimize_window(hwnd: isize) -> bool {
+    post_system_command(hwnd, SC_MINIMIZE)
+}
+
+/// Asks the window to maximize, or to restore if it already is maximized or
+/// minimized, as the green macOS traffic light does. Returns whether the
+/// request was posted.
+pub fn request_toggle_maximize_window(hwnd: isize) -> bool {
+    let window = HWND(hwnd as *mut _);
+    // SAFETY: Read-only state queries on a handle validated by `IsWindow`.
+    let restore = unsafe {
+        IsWindow(Some(window)).as_bool()
+            && (IsZoomed(window).as_bool() || IsIconic(window).as_bool())
+    };
+    post_system_command(hwnd, if restore { SC_RESTORE } else { SC_MAXIMIZE })
+}
+
+fn post_system_command(hwnd: isize, command: u32) -> bool {
+    let hwnd = HWND(hwnd as *mut _);
+    // SAFETY: Read-only window validation and posting WM_SYSCOMMAND.
+    unsafe {
+        if !IsWindow(Some(hwnd)).as_bool() {
+            return false;
+        }
+        PostMessageW(
+            Some(hwnd),
+            WM_SYSCOMMAND,
+            WPARAM(command as usize),
             LPARAM(0),
         )
         .is_ok()

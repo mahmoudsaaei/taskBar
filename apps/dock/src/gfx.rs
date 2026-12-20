@@ -158,6 +158,16 @@ pub(crate) mod network_glyph {
     pub const WIFI_FULL: char = '\u{E701}';
 }
 
+/// Symbols `Gfx::mac_symbol_brush` draws.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MacSymbol {
+    Search,
+    Bluetooth,
+    Chevron,
+    /// A speaker with 0-3 waves, or crossed out when `None` (muted).
+    Speaker(Option<u8>),
+}
+
 pub struct LabelBrush {
     pub brush: CompositionSurfaceBrush,
     pub width: f32,
@@ -1126,6 +1136,354 @@ impl Gfx {
                     stroke_width,
                     None,
                 );
+            }
+            Ok(())
+        })
+    }
+
+    /// Glass finish for the menu bar: a sheen fading down from the top and a
+    /// fine hairline along the bottom. Narrow on purpose: it stretches across.
+    pub fn bar_glass_brush(
+        &self,
+        height: u32,
+        strength: f32,
+        light: bool,
+    ) -> Result<CompositionSurfaceBrush> {
+        let strength = strength.clamp(0.0, 1.0);
+        let h = height as f32;
+        self.draw(16, height, |dc| {
+            let top = (if light { 0.45 } else { 0.16 }) * strength;
+            let line = if light {
+                rgb(0.0, 0.0, 0.0, 0.14 * strength)
+            } else {
+                rgb(1.0, 1.0, 1.0, 0.22 * strength)
+            };
+            let stops = [
+                D2D1_GRADIENT_STOP {
+                    position: 0.0,
+                    color: rgb(1.0, 1.0, 1.0, top),
+                },
+                D2D1_GRADIENT_STOP {
+                    position: 0.6,
+                    color: rgb(1.0, 1.0, 1.0, 0.0),
+                },
+                D2D1_GRADIENT_STOP {
+                    position: 1.0,
+                    color: rgb(1.0, 1.0, 1.0, 0.0),
+                },
+            ];
+            // SAFETY: Brushes live for the duration of the drawing calls.
+            unsafe {
+                let collection = dc.CreateGradientStopCollection(
+                    &stops,
+                    D2D1_COLOR_SPACE_SRGB,
+                    D2D1_COLOR_SPACE_SRGB,
+                    D2D1_BUFFER_PRECISION_8BPC_UNORM,
+                    D2D1_EXTEND_MODE_CLAMP,
+                    D2D1_COLOR_INTERPOLATION_MODE_PREMULTIPLIED,
+                )?;
+                let sheen = dc.CreateLinearGradientBrush(
+                    &D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                        startPoint: Vector2 { X: 0.0, Y: 0.0 },
+                        endPoint: Vector2 { X: 0.0, Y: h },
+                    },
+                    None,
+                    &collection,
+                )?;
+                dc.FillRectangle(
+                    &D2D_RECT_F {
+                        left: 0.0,
+                        top: 0.0,
+                        right: 16.0,
+                        bottom: h,
+                    },
+                    &sheen,
+                );
+                let hairline = dc.CreateSolidColorBrush(&line, None)?;
+                dc.FillRectangle(
+                    &D2D_RECT_F {
+                        left: 0.0,
+                        top: h - 1.0,
+                        right: 16.0,
+                        bottom: h,
+                    },
+                    &hairline,
+                );
+            }
+            Ok(())
+        })
+    }
+
+    /// Thin rounded macOS-style status symbols, drawn as strokes instead of
+    /// the Windows icon font. `level` (0-3) is the volume's waves.
+    pub fn mac_symbol_brush(
+        &self,
+        symbol: MacSymbol,
+        scale: f32,
+        ink: Ink,
+    ) -> Result<LabelBrush> {
+        let side = (18.0 * scale).round().max(8.0);
+        let brush = self.draw(side as u32, side as u32, |dc| {
+            let u = side / 18.0;
+            // SAFETY: The brush lives for the drawing calls.
+            unsafe {
+                let pen = dc.CreateSolidColorBrush(&ink.color(), None)?;
+                let stroke = (1.4 * u).max(1.0);
+                let line = |a: (f32, f32), b: (f32, f32)| {
+                    dc.DrawLine(
+                        Vector2 { X: a.0 * u, Y: a.1 * u },
+                        Vector2 { X: b.0 * u, Y: b.1 * u },
+                        &pen,
+                        stroke,
+                        None,
+                    );
+                };
+                let ring = |cx: f32, cy: f32, r: f32| {
+                    dc.DrawEllipse(
+                        &D2D1_ELLIPSE {
+                            point: Vector2 { X: cx * u, Y: cy * u },
+                            radiusX: r * u,
+                            radiusY: r * u,
+                        },
+                        &pen,
+                        stroke,
+                        None,
+                    );
+                };
+                match symbol {
+                    MacSymbol::Search => {
+                        ring(7.8, 7.8, 4.6);
+                        line((11.3, 11.3), (15.5, 15.5));
+                    }
+                    MacSymbol::Bluetooth => {
+                        line((9.0, 2.5), (9.0, 15.5));
+                        line((9.0, 2.5), (13.0, 6.0));
+                        line((13.0, 6.0), (5.0, 12.0));
+                        line((9.0, 15.5), (13.0, 12.0));
+                        line((13.0, 12.0), (5.0, 6.0));
+                    }
+                    MacSymbol::Chevron => {
+                        line((5.0, 7.0), (9.0, 11.0));
+                        line((9.0, 11.0), (13.0, 7.0));
+                    }
+                    MacSymbol::Speaker(level) => {
+                        // Speaker body.
+                        line((3.0, 7.5), (5.5, 7.5));
+                        line((3.0, 7.5), (3.0, 10.5));
+                        line((3.0, 10.5), (5.5, 10.5));
+                        line((5.5, 7.5), (9.0, 4.5));
+                        line((5.5, 10.5), (9.0, 13.5));
+                        line((9.0, 4.5), (9.0, 13.5));
+                        match level {
+                            None => {
+                                line((11.5, 7.0), (16.0, 11.0));
+                                line((16.0, 7.0), (11.5, 11.0));
+                            }
+                            Some(waves) => {
+                                for wave in 0..waves.min(3) {
+                                    let r = 2.0 + f32::from(wave) * 2.2;
+                                    line((11.0 + r * 0.25, 9.0 - r), (11.0 + r * 0.55, 9.0 - r * 0.4));
+                                    line((11.0 + r * 0.55, 9.0 - r * 0.4), (11.0 + r * 0.55, 9.0 + r * 0.4));
+                                    line((11.0 + r * 0.55, 9.0 + r * 0.4), (11.0 + r * 0.25, 9.0 + r));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(())
+        })?;
+        Ok(LabelBrush {
+            brush,
+            width: side,
+            height: side,
+        })
+    }
+
+    /// A glass finish for a rounded panel of `width` x `height` pixels: a soft
+    /// white sheen fading from the top edge and a fine light rim all around.
+    /// `strength` goes from 0.0 (invisible) to 1.0.
+    pub fn glass_sheen_brush(
+        &self,
+        width: u32,
+        height: u32,
+        radius: f32,
+        strength: f32,
+        light: bool,
+    ) -> Result<CompositionSurfaceBrush> {
+        let strength = strength.clamp(0.0, 1.0);
+        let (w, h) = (width as f32, height as f32);
+        self.draw(width, height, |dc| {
+            let sheen_top = (if light { 0.50 } else { 0.20 }) * strength;
+            let rim_alpha = (if light { 0.70 } else { 0.30 }) * strength;
+            let stops = [
+                D2D1_GRADIENT_STOP {
+                    position: 0.0,
+                    color: rgb(1.0, 1.0, 1.0, sheen_top),
+                },
+                D2D1_GRADIENT_STOP {
+                    position: 0.55,
+                    color: rgb(1.0, 1.0, 1.0, 0.0),
+                },
+                D2D1_GRADIENT_STOP {
+                    position: 1.0,
+                    color: rgb(1.0, 1.0, 1.0, 0.0),
+                },
+            ];
+            // SAFETY: Brushes and geometry live for the duration of the drawing calls.
+            unsafe {
+                let collection = dc.CreateGradientStopCollection(
+                    &stops,
+                    D2D1_COLOR_SPACE_SRGB,
+                    D2D1_COLOR_SPACE_SRGB,
+                    D2D1_BUFFER_PRECISION_8BPC_UNORM,
+                    D2D1_EXTEND_MODE_CLAMP,
+                    D2D1_COLOR_INTERPOLATION_MODE_PREMULTIPLIED,
+                )?;
+                let sheen = dc.CreateLinearGradientBrush(
+                    &D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                        startPoint: Vector2 { X: 0.0, Y: 0.0 },
+                        endPoint: Vector2 { X: 0.0, Y: h },
+                    },
+                    None,
+                    &collection,
+                )?;
+                dc.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: 0.0,
+                            top: 0.0,
+                            right: w,
+                            bottom: h,
+                        },
+                        radiusX: radius,
+                        radiusY: radius,
+                    },
+                    &sheen,
+                );
+                let rim = dc.CreateSolidColorBrush(&rgb(1.0, 1.0, 1.0, rim_alpha), None)?;
+                dc.DrawRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: 0.5,
+                            top: 0.5,
+                            right: w - 0.5,
+                            bottom: h - 0.5,
+                        },
+                        radiusX: (radius - 0.5).max(0.0),
+                        radiusY: (radius - 0.5).max(0.0),
+                    },
+                    &rim,
+                    1.0,
+                    None,
+                );
+            }
+            Ok(())
+        })
+    }
+
+    /// One macOS "traffic light": a glossy red, yellow or green disc with a
+    /// fine darker rim. With `glyph` it also shows its symbol (cross, minus or
+    /// plus), as macOS does while the pointer is over the three lights.
+    pub fn traffic_light_brush(
+        &self,
+        side: u32,
+        control: muelle_core::preview::WindowControl,
+        glyph: bool,
+    ) -> Result<CompositionSurfaceBrush> {
+        use muelle_core::preview::WindowControl;
+        let size = side as f32;
+        self.draw(side, side, |dc| {
+            let center = size / 2.0;
+            let radius = (size / 2.0) - 0.75;
+            let disc = D2D1_ELLIPSE {
+                point: Vector2 {
+                    X: center,
+                    Y: center,
+                },
+                radiusX: radius,
+                radiusY: radius,
+            };
+            // (top of the gloss, bottom of the gloss, symbol colour)
+            let (top, bottom, ink) = match control {
+                WindowControl::Close => (
+                    rgb(1.0, 0.45, 0.42, 1.0),
+                    rgb(0.93, 0.31, 0.28, 1.0),
+                    rgb(0.30, 0.02, 0.02, 0.72),
+                ),
+                WindowControl::Minimize => (
+                    rgb(1.0, 0.80, 0.28, 1.0),
+                    rgb(0.93, 0.68, 0.12, 1.0),
+                    rgb(0.35, 0.22, 0.0, 0.72),
+                ),
+                WindowControl::Maximize => (
+                    rgb(0.30, 0.84, 0.35, 1.0),
+                    rgb(0.13, 0.70, 0.22, 1.0),
+                    rgb(0.0, 0.26, 0.04, 0.72),
+                ),
+            };
+            let stops = [
+                D2D1_GRADIENT_STOP {
+                    position: 0.0,
+                    color: top,
+                },
+                D2D1_GRADIENT_STOP {
+                    position: 1.0,
+                    color: bottom,
+                },
+            ];
+            // SAFETY: Direct2D drawing calls with valid brushes.
+            unsafe {
+                let collection = dc.CreateGradientStopCollection(
+                    &stops,
+                    D2D1_COLOR_SPACE_SRGB,
+                    D2D1_COLOR_SPACE_SRGB,
+                    D2D1_BUFFER_PRECISION_8BPC_UNORM,
+                    D2D1_EXTEND_MODE_CLAMP,
+                    D2D1_COLOR_INTERPOLATION_MODE_PREMULTIPLIED,
+                )?;
+                let gloss = dc.CreateLinearGradientBrush(
+                    &D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                        startPoint: Vector2 { X: 0.0, Y: 0.0 },
+                        endPoint: Vector2 { X: 0.0, Y: size },
+                    },
+                    None,
+                    &collection,
+                )?;
+                dc.FillEllipse(&disc, &gloss);
+                let rim = dc.CreateSolidColorBrush(&rgb(0.0, 0.0, 0.0, 0.2), None)?;
+                dc.DrawEllipse(&disc, &rim, 1.0, None);
+                if glyph {
+                    let pen = dc.CreateSolidColorBrush(&ink, None)?;
+                    let arm = radius * 0.46;
+                    let stroke = (size * 0.1).max(1.1);
+                    let line = |from: (f32, f32), to: (f32, f32)| {
+                        dc.DrawLine(
+                            Vector2 {
+                                X: center + from.0,
+                                Y: center + from.1,
+                            },
+                            Vector2 {
+                                X: center + to.0,
+                                Y: center + to.1,
+                            },
+                            &pen,
+                            stroke,
+                            None,
+                        );
+                    };
+                    match control {
+                        WindowControl::Close => {
+                            line((-arm, -arm), (arm, arm));
+                            line((-arm, arm), (arm, -arm));
+                        }
+                        WindowControl::Minimize => line((-arm, 0.0), (arm, 0.0)),
+                        WindowControl::Maximize => {
+                            line((-arm, 0.0), (arm, 0.0));
+                            line((0.0, -arm), (0.0, arm));
+                        }
+                    }
+                }
             }
             Ok(())
         })

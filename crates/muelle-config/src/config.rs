@@ -118,6 +118,19 @@ pub struct Config {
     pub show_other_workspaces: bool,
     /// Which apps open their window previews while hovered (issue #156).
     pub window_previews: WindowPreviews,
+    /// macOS "traffic lights" on each window preview card: close (red),
+    /// minimize (yellow) and maximize/restore (green). Off keeps the single
+    /// close button.
+    pub window_traffic_lights: bool,
+    /// Diameter of each traffic-light button, in logical pixels.
+    pub traffic_light_size: u8,
+    /// Space between the three traffic-light buttons, in logical pixels.
+    pub traffic_light_spacing: u8,
+    /// Glass finish on the window preview cards (frosted body, soft sheen
+    /// and a fine light edge).
+    pub window_preview_glass: bool,
+    /// How strong that glass finish is, from 0 to 100 percent.
+    pub window_preview_glass_strength: u8,
     /// A click on an app with several windows shows them to pick from, as on
     /// the Windows taskbar. Off, the click brings the app forward with its
     /// most recently used window in front, as on macOS, and a click on the app
@@ -214,6 +227,16 @@ pub struct Config {
     pub menu_bar_clock_format: ClockFormat,
     /// Font size of the clock, in logical pixels.
     pub menu_bar_clock_size: u8,
+    /// Height of the menu bar, in logical pixels (macOS uses 24-28).
+    pub menu_bar_height: u8,
+    /// Glass finish on the menu bar: translucent frosted strip with a fine
+    /// light edge along its bottom.
+    pub menu_bar_glass: bool,
+    /// How strong that glass finish is, from 0 to 100 percent.
+    pub menu_bar_glass_strength: u8,
+    /// Thin, rounded macOS-style status icons (Wi-Fi, volume, battery...)
+    /// instead of the Windows glyphs.
+    pub menu_bar_mac_icons: bool,
     /// The notch grows into its popup, as one piece.
     pub menu_bar_island_merged: bool,
     /// The grown notch takes the colour of what is playing, as a solid shape,
@@ -406,6 +429,11 @@ impl Config {
         self.magnified_size = self
             .magnified_size
             .clamp(self.icon_size, MAX_MAGNIFIED_SIZE);
+        self.traffic_light_size = self.traffic_light_size.clamp(10, 20);
+        self.traffic_light_spacing = self.traffic_light_spacing.clamp(4, 16);
+        self.window_preview_glass_strength = self.window_preview_glass_strength.min(100);
+        self.menu_bar_height = self.menu_bar_height.clamp(22, 44);
+        self.menu_bar_glass_strength = self.menu_bar_glass_strength.min(100);
         self.icon_tile_colors = self
             .icon_tile_colors
             .into_iter()
@@ -547,6 +575,11 @@ impl Default for Config {
             show_minimized: false,
             show_other_workspaces: false,
             window_previews: WindowPreviews::Multiple,
+            window_traffic_lights: true,
+            traffic_light_size: 12,
+            traffic_light_spacing: 8,
+            window_preview_glass: true,
+            window_preview_glass_strength: 60,
             click_shows_windows: true,
             jump_lists: true,
             menu_bar: true,
@@ -580,6 +613,10 @@ impl Default for Config {
             menu_bar_icon_spacing: 16,
             menu_bar_clock_format: ClockFormat::Full,
             menu_bar_clock_size: 13,
+            menu_bar_height: 28,
+            menu_bar_glass: true,
+            menu_bar_glass_strength: 60,
+            menu_bar_mac_icons: true,
             menu_bar_island_merged: false,
             menu_bar_island_cover_tint: false,
             menu_bar_island_dark_popups: true,

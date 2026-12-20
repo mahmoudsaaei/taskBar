@@ -3,6 +3,7 @@
 
 mod peek;
 
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
@@ -53,7 +54,57 @@ const CAPTION_INSET: f32 = 8.0;
 const PREVIEW_INSET: f32 = 4.0;
 const CLOSE_BUTTON_GAP: f32 = 4.0;
 const OPEN_SECONDS: f32 = 0.2;
+/// Gap between the last traffic light and the window's title, at scale 1.0.
+const LIGHTS_TITLE_GAP: f32 = 8.0;
 const LEAVE_DELAY: Duration = Duration::from_millis(400);
+
+/// How the preview cards look and what they offer; set from the settings and
+/// read when a view opens. The default is the original single close button.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PreviewStyle {
+    /// macOS traffic lights (close, minimize, maximize) instead of one close button.
+    pub traffic_lights: bool,
+    /// Diameter of each light, in logical pixels.
+    pub light_size: u8,
+    /// Space between the lights, in logical pixels.
+    pub light_spacing: u8,
+    /// Glass finish on the cards.
+    pub glass: bool,
+    /// Glass strength, 0 to 100.
+    pub glass_strength: u8,
+}
+
+impl PreviewStyle {
+    pub const DEFAULT: Self = Self {
+        traffic_lights: false,
+        light_size: 12,
+        light_spacing: 8,
+        glass: false,
+        glass_strength: 60,
+    };
+}
+
+impl Default for PreviewStyle {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+static STYLE: Mutex<PreviewStyle> = Mutex::new(PreviewStyle::DEFAULT);
+
+/// Applies the settings to the views opened from now on.
+pub fn set_style(style: PreviewStyle) {
+    if let Ok(mut current) = STYLE.lock() {
+        *current = style;
+    }
+}
+
+fn current_style() -> PreviewStyle {
+    STYLE
+        .lock()
+        .map(|style| *style)
+        .unwrap_or(PreviewStyle::DEFAULT)
+}
 
 /// Pure layout shared by rendering and hit testing, including negative-origin
 /// monitors. Overflow is paged instead of shrinking previews to unreadable sizes.
@@ -148,6 +199,34 @@ impl MultiWindowLayout {
         })
     }
 
+    /// The card and traffic light under `point`, if any.
+    fn hit_traffic(
+        &self,
+        point: POINT,
+        scale: f32,
+        style: PreviewStyle,
+    ) -> Option<(usize, muelle_core::preview::WindowControl)> {
+        self.cards.iter().enumerate().find_map(|(index, rect)| {
+            let card_rect = muelle_core::layout::Rect {
+                x: rect.left as f32,
+                y: rect.top as f32,
+                width: (rect.right - rect.left) as f32,
+                height: (rect.bottom - rect.top) as f32,
+            };
+            muelle_core::preview::hit_test_traffic_lights(
+                card_rect,
+                scale,
+                f32::from(style.light_size),
+                f32::from(style.light_spacing),
+                muelle_core::preview::Point {
+                    x: point.x as f32,
+                    y: point.y as f32,
+                },
+            )
+            .map(|control| (index, control))
+        })
+    }
+
     fn keeps_open(&self, anchor: RECT, point: POINT) -> bool {
         if contains(self.bounds, point) || contains(anchor, point) {
             return true;
@@ -216,10 +295,39 @@ fn thumbnail_top_inset(scale: f32) -> f32 {
         .max(close.visual.y + close.visual.height + CLOSE_BUTTON_GAP * scale.max(0.5))
 }
 
+/// Like `thumbnail_top_inset`, for the row of traffic lights when they are on.
+fn thumbnail_top_inset_for(scale: f32, style: PreviewStyle) -> f32 {
+    if !style.traffic_lights {
+        return thumbnail_top_inset(scale);
+    }
+    let lights = muelle_core::preview::traffic_light_bounds(
+        muelle_core::layout::Rect {
+            x: 0.0,
+            y: 0.0,
+            width: CARD_WIDTH,
+            height: CARD_HEIGHT,
+        },
+        scale,
+        f32::from(style.light_size),
+        f32::from(style.light_spacing),
+    );
+    (CAPTION_HEIGHT * scale)
+        .max(lights[0].visual.y + lights[0].visual.height + CLOSE_BUTTON_GAP * scale.max(0.5))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MultiWindowAction {
     Activate(isize),
     Close(isize),
+    Minimize(isize),
+    ToggleMaximize(isize),
+}
+
+/// One traffic light of a card: its visual and its two looks.
+struct TrafficLight {
+    visual: SpriteVisual,
+    plain: CompositionSurfaceBrush,
+    glyph: CompositionSurfaceBrush,
 }
 
 struct Card {
@@ -228,6 +336,9 @@ struct Card {
     close_btn: SpriteVisual,
     close_normal_brush: CompositionSurfaceBrush,
     close_hover_brush: CompositionSurfaceBrush,
+    /// The three traffic lights, in `WindowControl::ALL` order; empty when
+    /// the cards use the single close button.
+    lights: Vec<TrafficLight>,
 }
 
 pub struct MultiWindowView {
@@ -247,7 +358,8 @@ pub struct MultiWindowView {
     left_at: Option<Instant>,
     pressed: Option<usize>,
     close_hovered: Option<usize>,
-    close_pressed: Option<usize>,
+    close_pressed: Option<(usize, muelle_core::preview::WindowControl)>,
+    style: PreviewStyle,
     mouse_was_down: bool,
     foreground: isize,
     peek_dwell: peek::Dwell,
@@ -329,6 +441,7 @@ impl MultiWindowView {
             pressed: None,
             close_hovered: None,
             close_pressed: None,
+            style: current_style(),
             mouse_was_down: false,
             foreground: tracker::foreground_window(),
             peek_dwell: peek::Dwell::default(),
@@ -444,24 +557,46 @@ impl MultiWindowView {
                 Y: muelle_core::preview::PREVIEW_CARD_CORNER_RADIUS * self.scale,
             })?;
             card.SetClip(&c.CreateGeometricClipWithGeometry(&shape)?)?;
+            let strength = f32::from(self.style.glass_strength.min(100)) / 100.0;
+            // Glass cards let more of the blurred panel through.
+            let body_alpha = |base: f32| -> u8 {
+                if self.style.glass {
+                    (base * (1.0 - 0.35 * strength)).round() as u8
+                } else {
+                    base as u8
+                }
+            };
             let background = c.CreateSpriteVisual()?;
             background.SetSize(size)?;
             background.SetBrush(&c.CreateColorBrushWithColor(if self.theme.light {
                 Color {
-                    A: 56,
+                    A: body_alpha(56.0),
                     R: 241,
                     G: 241,
                     B: 244,
                 }
             } else {
                 Color {
-                    A: 40,
+                    A: body_alpha(40.0),
                     R: 38,
                     G: 38,
                     B: 43,
                 }
             })?)?;
             card.Children()?.InsertAtTop(&background)?;
+            if self.style.glass {
+                let sheen = gfx.glass_sheen_brush(
+                    size.X.round().max(1.0) as u32,
+                    size.Y.round().max(1.0) as u32,
+                    muelle_core::preview::PREVIEW_CARD_CORNER_RADIUS * self.scale,
+                    strength,
+                    self.theme.light,
+                )?;
+                let gloss = c.CreateSpriteVisual()?;
+                gloss.SetSize(size)?;
+                gloss.SetBrush(&sheen)?;
+                card.Children()?.InsertAtTop(&gloss)?;
+            }
             let highlight = c.CreateSpriteVisual()?;
             highlight.SetSize(size)?;
             highlight.SetBrush(&c.CreateColorBrushWithColor(Color {
@@ -487,14 +622,39 @@ impl MultiWindowView {
                 },
                 self.scale,
             );
-            let label = gfx.text_brush_fitted(
-                &title,
+            let card_rect = muelle_core::layout::Rect {
+                x: 0.0,
+                y: 0.0,
+                width: size.X,
+                height: size.Y,
+            };
+            let lights_geometry = muelle_core::preview::traffic_light_bounds(
+                card_rect,
                 self.scale,
-                13.0,
-                false,
-                ink,
-                (close_bounds.hit.x - (CAPTION_INSET + CLOSE_BUTTON_GAP) * self.scale).max(1.0),
-            )?;
+                f32::from(self.style.light_size),
+                f32::from(self.style.light_spacing),
+            );
+            // With traffic lights the title starts after them; otherwise it
+            // keeps the room left of the single close button.
+            let (caption_x, caption_room) = if self.style.traffic_lights {
+                let x = lights_geometry[2].visual.x
+                    + lights_geometry[2].visual.width
+                    + LIGHTS_TITLE_GAP * self.scale;
+                (x, (size.X - x - CAPTION_INSET * self.scale).max(1.0))
+            } else {
+                (
+                    CAPTION_INSET * self.scale,
+                    (close_bounds.hit.x - (CAPTION_INSET + CLOSE_BUTTON_GAP) * self.scale).max(1.0),
+                )
+            };
+            let label = gfx.text_brush_fitted(&title, self.scale, 13.0, false, ink, caption_room)?;
+            let caption_y = if self.style.traffic_lights {
+                (lights_geometry[0].visual.y + lights_geometry[0].visual.height / 2.0
+                    - label.height / 2.0)
+                    .round()
+            } else {
+                ((CAPTION_HEIGHT * self.scale - label.height) / 2.0).round()
+            };
             let caption = c.CreateSpriteVisual()?;
             caption.SetBrush(&label.brush)?;
             caption.SetSize(Vector2 {
@@ -502,8 +662,8 @@ impl MultiWindowView {
                 Y: label.height,
             })?;
             caption.SetOffset(Vector3 {
-                X: CAPTION_INSET * self.scale,
-                Y: ((CAPTION_HEIGHT * self.scale - label.height) / 2.0).round(),
+                X: caption_x,
+                Y: caption_y,
                 Z: 0.0,
             })?;
             card.Children()?.InsertAtTop(&caption)?;
@@ -532,10 +692,41 @@ impl MultiWindowView {
                     Z: 0.0,
                 })?;
                 btn_visual.SetOpacity(0.0)?;
-                card.Children()?.InsertAtTop(&btn_visual)?;
+                if !self.style.traffic_lights {
+                    card.Children()?.InsertAtTop(&btn_visual)?;
+                }
 
                 (btn_visual, normal_brush, hover_brush)
             };
+
+            let mut lights = Vec::new();
+            if self.style.traffic_lights {
+                for (control, bounds) in muelle_core::preview::WindowControl::ALL
+                    .into_iter()
+                    .zip(lights_geometry)
+                {
+                    let side = bounds.visual.width.max(1.0) as u32;
+                    let plain = gfx.traffic_light_brush(side, control, false)?;
+                    let glyph = gfx.traffic_light_brush(side, control, true)?;
+                    let visual = c.CreateSpriteVisual()?;
+                    visual.SetBrush(&plain)?;
+                    visual.SetSize(Vector2 {
+                        X: bounds.visual.width,
+                        Y: bounds.visual.height,
+                    })?;
+                    visual.SetOffset(Vector3 {
+                        X: bounds.visual.x,
+                        Y: bounds.visual.y,
+                        Z: 0.0,
+                    })?;
+                    card.Children()?.InsertAtTop(&visual)?;
+                    lights.push(TrafficLight {
+                        visual,
+                        plain,
+                        glyph,
+                    });
+                }
+            }
 
             layers.InsertAtTop(&card)?;
             self.cards.push(Card {
@@ -544,6 +735,7 @@ impl MultiWindowView {
                 close_btn,
                 close_normal_brush,
                 close_hover_brush,
+                lights,
             });
         }
         if let Some(target) = &self.target {
@@ -552,6 +744,18 @@ impl MultiWindowView {
         self.opened = Instant::now();
         self.drawn = None;
         Ok(())
+    }
+
+    /// The card and control under `point`, if any: a traffic light, or the
+    /// close button when the cards have only that.
+    fn control_at(&self, point: POINT) -> Option<(usize, muelle_core::preview::WindowControl)> {
+        if self.style.traffic_lights {
+            self.layout.hit_traffic(point, self.scale, self.style)
+        } else {
+            self.layout
+                .hit_close(point, self.scale)
+                .map(|index| (index, muelle_core::preview::WindowControl::Close))
+        }
     }
 
     fn update(&mut self) -> Result<()> {
@@ -567,7 +771,7 @@ impl MultiWindowView {
         };
         let eased = 1.0 - (1.0 - progress).powi(3);
         let hovered = self.layout.hit(cursor);
-        let close_hovered = self.layout.hit_close(cursor, self.scale);
+        let close_hovered = self.control_at(cursor).map(|(index, _)| index);
         if progress >= 1.0 && self.drawn == Some(hovered) && self.close_hovered == close_hovered {
             return Ok(());
         }
@@ -601,12 +805,21 @@ impl MultiWindowView {
             })?;
             card.close_btn
                 .SetOpacity(if hovered == Some(index) { 1.0 } else { 0.0 })?;
+            // The lights always show; the pointer over any one of them reveals
+            // all three symbols, as on macOS.
+            for light in &card.lights {
+                light.visual.SetBrush(if close_hovered == Some(index) {
+                    &light.glyph
+                } else {
+                    &light.plain
+                })?;
+            }
             if let Some(&hwnd) = self.windows.get(self.page + index) {
                 self.thumbnails.place_preview(
                     hwnd,
                     RECT {
                         left: (x + PREVIEW_INSET * self.scale).round() as i32,
-                        top: (y + thumbnail_top_inset(self.scale)).round() as i32,
+                        top: (y + thumbnail_top_inset_for(self.scale, self.style)).round() as i32,
                         right: (x + width - PREVIEW_INSET * self.scale).round() as i32,
                         bottom: (y + (CARD_HEIGHT - PREVIEW_INSET) * self.scale).round() as i32,
                     },
@@ -672,7 +885,7 @@ impl MultiWindowView {
         };
         let settled = !self.animated || self.opened.elapsed().as_secs_f32() >= OPEN_SECONDS;
         let target =
-            (settled && !self.mouse_was_down && self.layout.hit_close(local, self.scale).is_none())
+            (settled && !self.mouse_was_down && self.control_at(local).is_none())
                 .then(|| self.layout.hit(local))
                 .flatten()
                 .and_then(|index| self.windows.get(self.page + index).copied());
@@ -727,8 +940,8 @@ impl MultiWindowView {
         self.clear_peek();
         // Do not select a card while it is still moving past another card.
         if !self.animated || self.opened.elapsed().as_secs_f32() >= OPEN_SECONDS {
-            if let Some(index) = self.layout.hit_close(point, self.scale) {
-                self.close_pressed = Some(index);
+            if let Some(pressed) = self.control_at(point) {
+                self.close_pressed = Some(pressed);
                 self.pressed = None;
                 return;
             }
@@ -745,14 +958,19 @@ impl MultiWindowView {
     }
 
     fn release_at(&mut self, point: POINT) -> Option<MultiWindowAction> {
-        if let Some(pressed_close) = self.close_pressed.take()
-            && self.layout.hit_close(point, self.scale) == Some(pressed_close)
+        if let Some((index, control)) = self.close_pressed.take()
+            && self.control_at(point) == Some((index, control))
         {
+            use muelle_core::preview::WindowControl;
             return self
                 .windows
-                .get(self.page + pressed_close)
+                .get(self.page + index)
                 .copied()
-                .map(MultiWindowAction::Close);
+                .map(|hwnd| match control {
+                    WindowControl::Close => MultiWindowAction::Close(hwnd),
+                    WindowControl::Minimize => MultiWindowAction::Minimize(hwnd),
+                    WindowControl::Maximize => MultiWindowAction::ToggleMaximize(hwnd),
+                });
         }
         let hit = self.layout.hit(point);
         self.pressed

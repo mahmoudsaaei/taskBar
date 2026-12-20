@@ -59,6 +59,94 @@ pub fn close_button_bounds(card: Rect, scale: f32) -> CloseButtonBounds {
     CloseButtonBounds { visual, hit }
 }
 
+/// The three macOS "traffic light" controls of a preview card, left to right.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WindowControl {
+    Close,
+    Minimize,
+    Maximize,
+}
+
+impl WindowControl {
+    /// Left-to-right order, as on macOS: red, yellow, green.
+    pub const ALL: [Self; 3] = [Self::Close, Self::Minimize, Self::Maximize];
+}
+
+/// Distance from the card's left and top edges to the first light, at scale 1.0.
+pub const TRAFFIC_LIGHT_INSET: f32 = 8.0;
+
+/// Smallest and largest light diameters accepted, in logical pixels.
+pub const TRAFFIC_LIGHT_SIZE_RANGE: (u8, u8) = (10, 20);
+
+/// Visual and hit rectangles of the three traffic lights of `card`, in
+/// `WindowControl::ALL` order. `diameter` and `spacing` are logical pixels.
+/// Neighbouring hit targets tile without overlapping, so a click always
+/// belongs to exactly one control.
+#[must_use]
+pub fn traffic_light_bounds(
+    card: Rect,
+    scale: f32,
+    diameter: f32,
+    spacing: f32,
+) -> [CloseButtonBounds; 3] {
+    let scale = scale.max(0.5);
+    let side = (diameter * scale).round().max(1.0);
+    let gap = (spacing * scale).round().max(0.0);
+    let inset = (TRAFFIC_LIGHT_INSET * scale).ceil();
+    let hit_height = (MIN_CLOSE_HIT_TARGET * scale).max(side);
+    let vertical = (hit_height - side) / 2.0;
+    std::array::from_fn(|index| {
+        let x = card.x + inset + index as f32 * (side + gap);
+        let visual = Rect {
+            x,
+            y: card.y + inset,
+            width: side,
+            height: side,
+        };
+        let hit = Rect {
+            x: x - gap / 2.0,
+            y: visual.y - vertical,
+            width: side + gap,
+            height: hit_height,
+        };
+        CloseButtonBounds { visual, hit }
+    })
+}
+
+/// Right edge of the last traffic light, relative to the card's left edge.
+#[must_use]
+pub fn traffic_light_extent(scale: f32, diameter: f32, spacing: f32) -> f32 {
+    let bounds = traffic_light_bounds(
+        Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 0.0,
+            height: 0.0,
+        },
+        scale,
+        diameter,
+        spacing,
+    );
+    bounds[2].visual.x + bounds[2].visual.width
+}
+
+/// Which traffic light of `card`, if any, `point` is over.
+#[must_use]
+pub fn hit_test_traffic_lights(
+    card: Rect,
+    scale: f32,
+    diameter: f32,
+    spacing: f32,
+    point: Point,
+) -> Option<WindowControl> {
+    let bounds = traffic_light_bounds(card, scale, diameter, spacing);
+    WindowControl::ALL
+        .into_iter()
+        .zip(bounds)
+        .find(|(_, bounds)| contains(bounds.hit, point))
+        .map(|(control, _)| control)
+}
+
 /// Checks whether `point` is inside `rect`.
 #[must_use]
 pub fn contains(rect: Rect, point: Point) -> bool {
@@ -222,5 +310,74 @@ mod tests {
         assert!(finished);
         assert_eq!(closing.progress, 1.0);
         assert_eq!(closing.opacity_factor(), 0.0);
+    }
+    #[test]
+    fn traffic_lights_run_left_to_right_inside_the_card() {
+        let card = Rect {
+            x: 100.0,
+            y: 200.0,
+            width: 216.0,
+            height: 164.0,
+        };
+        for scale in [0.75, 1.0, 1.25, 1.5, 2.0] {
+            for (diameter, spacing) in [(10.0, 4.0), (12.0, 8.0), (20.0, 16.0)] {
+                let lights = traffic_light_bounds(card, scale, diameter, spacing);
+                assert!(lights[0].visual.x < lights[1].visual.x);
+                assert!(lights[1].visual.x < lights[2].visual.x);
+                assert!(lights[0].visual.x >= card.x);
+                assert!(lights[2].visual.x + lights[2].visual.width <= card.x + card.width);
+                // Hit targets never overlap, so one click is one control.
+                assert!(lights[0].hit.x + lights[0].hit.width <= lights[1].hit.x + 0.001);
+                assert!(lights[1].hit.x + lights[1].hit.width <= lights[2].hit.x + 0.001);
+                // Every hit target covers its visible circle.
+                for light in lights {
+                    assert!(light.hit.x <= light.visual.x + 0.001);
+                    assert!(light.hit.y <= light.visual.y + 0.001);
+                    assert!(light.hit.height >= light.visual.height);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn traffic_light_hit_test_picks_the_control_under_the_pointer() {
+        let card = Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 216.0,
+            height: 152.0,
+        };
+        let lights = traffic_light_bounds(card, 1.0, 12.0, 8.0);
+        let centre = |index: usize| Point {
+            x: lights[index].visual.x + lights[index].visual.width / 2.0,
+            y: lights[index].visual.y + lights[index].visual.height / 2.0,
+        };
+        assert_eq!(
+            hit_test_traffic_lights(card, 1.0, 12.0, 8.0, centre(0)),
+            Some(WindowControl::Close)
+        );
+        assert_eq!(
+            hit_test_traffic_lights(card, 1.0, 12.0, 8.0, centre(1)),
+            Some(WindowControl::Minimize)
+        );
+        assert_eq!(
+            hit_test_traffic_lights(card, 1.0, 12.0, 8.0, centre(2)),
+            Some(WindowControl::Maximize)
+        );
+        let body = Point { x: 150.0, y: 100.0 };
+        assert_eq!(hit_test_traffic_lights(card, 1.0, 12.0, 8.0, body), None);
+    }
+
+    #[test]
+    fn traffic_light_extent_matches_the_last_light() {
+        let card = Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 216.0,
+            height: 152.0,
+        };
+        let lights = traffic_light_bounds(card, 1.5, 14.0, 6.0);
+        let extent = traffic_light_extent(1.5, 14.0, 6.0);
+        assert!((extent - (lights[2].visual.x + lights[2].visual.width)).abs() < 0.001);
     }
 }

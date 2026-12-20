@@ -29,9 +29,10 @@ use crate::{
 };
 
 use super::{
-    Action, CLOCK_TIMER, HEIGHT, INPUT_EVERY_MS, INPUT_TIMER, Island, IslandAction, IslandSection,
+    Action, CLOCK_TIMER, INPUT_EVERY_MS, INPUT_TIMER, Island, IslandAction, IslandSection,
     Look, MONITOR_EVERY_MS, MONITOR_FIRST_MS, MONITOR_TIMER, MenuBar, NETWORK_TIMER, OFFLINE_GRACE,
     SECONDS_TIMER, Status, TRACK_GAP, TRACK_GAP_TIMER, accessory_readings,
+    bar_height,
     controls::same_volume_indicator,
     island::{available_panel, toggle_panel, usage_moment},
     status_tip,
@@ -249,7 +250,7 @@ impl MenuBar {
     }
 
     pub fn tray_context(&self, x: f32, y: f32) {
-        if y < 0.0 || y >= HEIGHT * self.look.as_ref().map_or(1.0, |look| look.scale) {
+        if y < 0.0 || y >= bar_height() * self.look.as_ref().map_or(1.0, |look| look.scale) {
             return;
         }
         if let Some((_, _, Action::TrayIcon(id))) = self
@@ -599,7 +600,7 @@ impl MenuBar {
     /// The part of the island under a right click at `x`, `y` on the bar, and
     /// where its menu hangs: centred under that part, below the bar.
     pub fn island_section_at(&self, x: f32, y: f32) -> Option<(IslandSection, POINT)> {
-        if y < 0.0 || y >= HEIGHT * self.look.as_ref().map_or(1.0, |look| look.scale) {
+        if y < 0.0 || y >= bar_height() * self.look.as_ref().map_or(1.0, |look| look.scale) {
             return None;
         }
         self.island_hits.iter().find_map(|hit| {
