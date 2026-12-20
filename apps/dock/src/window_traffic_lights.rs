@@ -478,6 +478,7 @@ fn reconcile(tracked: &[(isize, bool)]) {
                 if state.missed_syncs >= MAX_MISSED_SYNCS {
                     dead.push(target);
                 } else if state.visible && !is_eligible_target(target, true) {
+                    debug_log(&format!("hidden by reconcile (no longer eligible) {target:#x}"));
                     state.visible = false;
                     state.hovered = false;
                     state.pressed = None;
@@ -811,6 +812,7 @@ pub fn on_minimize_start(hwnd: isize) {
         if !state.visible {
             return None;
         }
+        debug_log(&format!("hidden by minimize start {hwnd:#x}"));
         state.visible = false;
         state.hovered = false;
         state.pressed = None;
@@ -922,7 +924,12 @@ fn sync_target(target: isize, minimized: bool, active: bool, style: Style, fast_
     let geom = match geometry {
         GeometryOutcome::Ready(geom) => geom,
         // Transient measurement failure: keep whatever is on screen.
-        GeometryOutcome::Transient => return,
+        GeometryOutcome::Transient => {
+            if !MANAGER.with_borrow(|mgr| mgr.overlays.get(&target).is_some_and(|s| s.visible)) {
+                debug_log(&format!("geometry transient, overlay not shown for {target:#x}"));
+            }
+            return;
+        }
         GeometryOutcome::Unsupported => {
             let overlay = MANAGER.with_borrow_mut(|mgr| {
                 let state = mgr.overlays.get_mut(&target)?;
@@ -1042,6 +1049,10 @@ fn sync_target(target: isize, minimized: bool, active: bool, style: Style, fast_
     } else if !state.visible && state.unsampled_syncs < MAX_UNSAMPLED_SYNCS {
         state.unsampled_syncs += 1;
         hold_back = true;
+        debug_log(&format!(
+            "holding back {target:#x}: no live caption colour yet ({}/{MAX_UNSAMPLED_SYNCS})",
+            state.unsampled_syncs
+        ));
         request_fast_watchdog();
     }
 
@@ -1100,7 +1111,7 @@ fn sync_target(target: isize, minimized: bool, active: bool, style: Style, fast_
     };
 
     // SAFETY: `state.overlay` is owned by this UI thread.
-    let positioned = unsafe {
+    let placed = unsafe {
         SetWindowPos(
             state.overlay,
             above,
@@ -1118,7 +1129,27 @@ fn sync_target(target: isize, minimized: bool, active: bool, style: Style, fast_
             },
             flags,
         )
-        .is_ok()
+    };
+    let positioned = match placed {
+        Ok(()) => true,
+        Err(error) => {
+            debug_log(&format!("SetWindowPos failed for {target:#x}: {error}"));
+            // Showing it at the wrong depth beats not showing it at all.
+            // SAFETY: `state.overlay` is owned by this UI thread.
+            !was_visible
+                && unsafe {
+                    SetWindowPos(
+                        state.overlay,
+                        None,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER,
+                    )
+                    .is_ok()
+                }
+        }
     };
 
     // Only mark the overlay visible once Windows actually showed it; otherwise
@@ -2024,7 +2055,7 @@ fn render_overlay(state: &OverlayState, style: Style) {
                 SourceConstantAlpha: 255,
                 AlphaFormat: AC_SRC_ALPHA as u8,
             };
-            let _ = UpdateLayeredWindow(
+            if let Err(error) = UpdateLayeredWindow(
                 state.overlay,
                 Some(screen),
                 Some(&dst),
@@ -2034,7 +2065,12 @@ fn render_overlay(state: &OverlayState, style: Style) {
                 COLORREF(0),
                 Some(&blend),
                 ULW_ALPHA,
-            );
+            ) {
+                debug_log(&format!(
+                    "UpdateLayeredWindow failed for {:#x}: {error}",
+                    state.target
+                ));
+            }
             SelectObject(memory, previous);
             let _ = DeleteObject(bitmap.into());
         }
