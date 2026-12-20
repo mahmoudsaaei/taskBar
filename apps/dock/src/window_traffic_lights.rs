@@ -4,13 +4,21 @@
 //!
 //! Each eligible window gets a tiny, non-activating, non-topmost layered popup
 //! pinned immediately above that window in Z-order (`GetWindow(GW_HWNDPREV)`).
-//! No DLL injection, no global mouse hooks, no timers, and zero GPU swapchain
-//! overhead: bitmaps are rendered directly as premultiplied 32-bit BGRA DIBs
-//! via `UpdateLayeredWindow`.
+//! No DLL injection, no global mouse hooks, and zero GPU swapchain overhead:
+//! bitmaps are rendered directly as premultiplied 32-bit BGRA DIBs via
+//! `UpdateLayeredWindow`.
+//!
+//! Window events alone cannot keep the overlays right (Windows reorders and
+//! shows windows without telling us), so a light watchdog timer re-checks
+//! them twice a second: it finds windows the dock's own list leaves out
+//! (dialogs, untitled windows), restacks overlays that fell behind their
+//! window, brings them back to the window's virtual desktop and takes the
+//! delayed caption-colour sample after an active/inactive fade.
 
 use std::{
     cell::RefCell,
     collections::{HashMap, HashSet},
+    time::{Duration, Instant},
 };
 
 use muelle_core::preview::WindowControl;
@@ -34,22 +42,24 @@ use windows::{
             },
         },
         System::{
+            Com::{CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx},
             LibraryLoader::GetModuleHandleW,
             Threading::GetCurrentProcessId,
         },
         UI::{
             HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI},
+            Shell::{IVirtualDesktopManager, VirtualDesktopManager},
             Input::KeyboardAndMouse::{
                 GetCapture, ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
             },
             WindowsAndMessaging::{
-                CreateWindowExW, DefWindowProcW, DestroyWindow, GA_ROOT, GW_HWNDPREV, GWL_EXSTYLE,
+                CreateWindowExW, DefWindowProcW, DestroyWindow, EnumWindows, GA_ROOT, GW_HWNDPREV, GWL_EXSTYLE,
                 GWL_STYLE, GetAncestor, GetClassNameW, GetClientRect, GetCursorPos, GetWindow,
                 GetWindowLongW, GetWindowRect, GetWindowThreadProcessId, HWND_TOP, HWND_TOPMOST,
-                IDC_ARROW, IsIconic, IsWindow, IsWindowVisible, IsZoomed, LoadCursorW,
+                IDC_ARROW, IsIconic, IsWindow, IsWindowVisible, IsZoomed, KillTimer, LoadCursorW,
                 MA_NOACTIVATE, RegisterClassW, SMTO_ABORTIFHUNG, SMTO_BLOCK, SWP_HIDEWINDOW,
                 SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
-                SendMessageTimeoutW,
+                SendMessageTimeoutW, SetTimer,
                 SetWindowPos, TITLEBARINFOEX, ULW_ALPHA, UpdateLayeredWindow, WINDOW_EX_STYLE,
                 WindowFromPoint, WM_CAPTURECHANGED, WM_GETTITLEBARINFOEX, WM_LBUTTONDOWN,
                 WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WNDCLASSW, WS_CAPTION, WS_CHILD,
@@ -58,7 +68,7 @@ use windows::{
             },
         },
     },
-    core::{PCWSTR, w},
+    core::{BOOL, PCWSTR, w},
 };
 
 const OVERLAY_CLASS: PCWSTR = w!("MuelleWindowTrafficLights");
@@ -98,6 +108,15 @@ const MAX_UNSAMPLED_SYNCS: u8 = 3;
 const BG_HYSTERESIS: i32 = 12;
 /// Upper bound for the Z-order walk in `insert_after_for_target`.
 const MAX_ZORDER_WALK: usize = 4096;
+/// How often the watchdog re-checks every overlay (and looks for new windows).
+const WATCHDOG_MS: u32 = 500;
+/// A window that gets a new active/inactive state is sampled again this long
+/// afterwards, once DWM has finished fading its title bar between the two
+/// colours. Sampling at the instant of the change read the old colour.
+const RESAMPLE_DELAY: Duration = Duration::from_millis(280);
+/// A window the watchdog found but could not give an overlay is not looked at
+/// again for this long.
+const REJECT_TTL: Duration = Duration::from_secs(1);
 
 /// Left-to-right display order matching Windows muscle memory and the design:
 /// Green (Maximize/Restore), Yellow (Minimize), Red (Close).
@@ -136,6 +155,8 @@ impl Default for Style {
 #[derive(Clone, Copy, Debug)]
 struct OverlayGeometry {
     rect: RECT,
+    /// The window's visible frame when this was measured.
+    frame: RECT,
     scale: f32,
     maximized: bool,
 }
@@ -169,6 +190,15 @@ struct OverlayState {
     /// `sync` passes spent waiting for a live caption-color sample before the
     /// first show.
     unsampled_syncs: u8,
+    /// The last live caption colour seen for `[inactive, active]`, so a
+    /// window changing state gets its colour back at once instead of
+    /// depending on a sample taken in the middle of DWM's fade.
+    bg_cache: [Option<[u8; 3]>; 2],
+    /// When to take the verifying caption sample after a state change.
+    resample_at: Option<Instant>,
+    /// The window's visible frame at the last measurement: when it has not
+    /// moved, the watchdog skips measuring again.
+    frame: RECT,
 }
 
 /// Result of measuring where the overlay should sit.
@@ -191,6 +221,13 @@ struct Manager {
     /// Reverse lookup: overlay HWND value -> target window HWND value.
     by_overlay: HashMap<isize, isize>,
     foreground: isize,
+    /// Thread timer of the watchdog; zero when it is not running.
+    timer: usize,
+    /// Windows the watchdog found but could not give an overlay, and when.
+    rejected: HashMap<isize, Instant>,
+    /// Shell service that says which virtual desktop a window lives on.
+    desktops: Option<IVirtualDesktopManager>,
+    desktops_failed: bool,
 }
 
 thread_local! {
@@ -216,6 +253,7 @@ pub fn set_style(enabled: bool, diameter: u8, spacing: u8) {
         if !next.enabled {
             let hwnds: Vec<HWND> = mgr.overlays.drain().map(|(_, s)| s.overlay).collect();
             mgr.by_overlay.clear();
+            mgr.rejected.clear();
             (true, hwnds, Vec::new())
         } else {
             let list: Vec<isize> = mgr.overlays.keys().copied().collect();
@@ -225,6 +263,11 @@ pub fn set_style(enabled: bool, diameter: u8, spacing: u8) {
     if !changed {
         return;
     }
+    if next.enabled {
+        start_watchdog();
+    } else {
+        stop_watchdog();
+    }
     for hwnd in to_destroy {
         destroy_hwnd(hwnd);
     }
@@ -233,8 +276,45 @@ pub fn set_style(enabled: bool, diameter: u8, spacing: u8) {
     }
 }
 
-/// Synchronizes overlays with the currently tracked user windows.
+/// Synchronizes overlays with the currently tracked user windows (and with
+/// any other window that can carry traffic lights).
 pub fn sync(windows: &[TrackedWindow]) {
+    let tracked: Vec<(isize, bool)> = windows.iter().map(|w| (w.hwnd, w.minimized)).collect();
+    reconcile(&tracked);
+}
+
+/// Starts the watchdog thread timer (once).
+fn start_watchdog() {
+    if MANAGER.with_borrow(|mgr| mgr.timer != 0) {
+        return;
+    }
+    // SAFETY: A thread timer (no window) on the UI thread: its callback runs
+    // from the dock's message loop, never concurrently with other dock code.
+    let id = unsafe { SetTimer(None, 0, WATCHDOG_MS, Some(watchdog_proc)) };
+    if id != 0 {
+        MANAGER.with_borrow_mut(|mgr| mgr.timer = id);
+    }
+}
+
+fn stop_watchdog() {
+    let id = MANAGER.with_borrow_mut(|mgr| std::mem::take(&mut mgr.timer));
+    if id != 0 {
+        // SAFETY: Kills the thread timer started by `start_watchdog`.
+        unsafe {
+            let _ = KillTimer(None, id);
+        }
+    }
+}
+
+unsafe extern "system" fn watchdog_proc(_: HWND, _: u32, _: usize, _: u32) {
+    reconcile(&[]);
+}
+
+/// One reconciliation pass. `tracked` is the dock's own window list (empty
+/// when the watchdog calls this): overlays follow that list *plus* every
+/// other top-level window that has the standard caption buttons, so dialogs,
+/// untitled windows and apps the dock cannot identify get them too.
+fn reconcile(tracked: &[(isize, bool)]) {
     let (enabled, style) = MANAGER.with_borrow(|mgr| (mgr.style.enabled, mgr.style));
     if !enabled {
         stop();
@@ -244,14 +324,17 @@ pub fn sync(windows: &[TrackedWindow]) {
     let front = tracker::foreground_window();
     MANAGER.with_borrow_mut(|mgr| mgr.foreground = front);
 
-    let tracked_set: HashSet<isize> = windows.iter().map(|w| w.hwnd).collect();
+    let discovered = discover_windows();
+    let mut present: HashSet<isize> = tracked.iter().map(|(hwnd, _)| *hwnd).collect();
+    present.extend(discovered.iter().copied());
+
     let (stale, to_hide): (Vec<HWND>, Vec<HWND>) = MANAGER.with_borrow_mut(|mgr| {
         let mut dead: Vec<isize> = Vec::new();
         let mut to_hide: Vec<HWND> = Vec::new();
         for (&target, state) in mgr.overlays.iter_mut() {
             if !is_live_window(target) {
                 dead.push(target);
-            } else if tracked_set.contains(&target) {
+            } else if present.contains(&target) {
                 state.missed_syncs = 0;
             } else {
                 // Not listed this pass: give it a short grace period instead of
@@ -268,6 +351,7 @@ pub fn sync(windows: &[TrackedWindow]) {
                 }
             }
         }
+        mgr.rejected.retain(|&hwnd, _| present.contains(&hwnd));
         let mut destroyed = Vec::with_capacity(dead.len());
         for target in dead {
             if let Some(state) = mgr.overlays.remove(&target) {
@@ -286,8 +370,228 @@ pub fn sync(windows: &[TrackedWindow]) {
         destroy_hwnd(hwnd);
     }
 
-    for window in windows {
-        sync_target(window.hwnd, window.minimized, window.hwnd == front, style, false);
+    let from_dock = !tracked.is_empty();
+    let mut seen: HashSet<isize> = HashSet::new();
+    for &(hwnd, minimized) in tracked {
+        seen.insert(hwnd);
+        visit_window(hwnd, minimized, front, style, true, from_dock);
+    }
+    for hwnd in discovered {
+        if seen.insert(hwnd) {
+            visit_window(hwnd, false, front, style, false, from_dock);
+        }
+    }
+}
+
+/// Brings one window's overlay up to date.
+///
+/// `listed` windows (the dock's own list) are always evaluated in full, as
+/// before. Windows only the watchdog found are skipped for a moment after a
+/// refusal, so a window that can never carry traffic lights costs nothing.
+/// An existing, unchanged overlay only gets the cheap checks.
+fn visit_window(
+    hwnd: isize,
+    minimized: bool,
+    front: isize,
+    style: Style,
+    listed: bool,
+    from_dock: bool,
+) {
+    let (has_overlay, recently_rejected) = MANAGER.with_borrow(|mgr| {
+        (
+            mgr.overlays.contains_key(&hwnd),
+            mgr.rejected
+                .get(&hwnd)
+                .is_some_and(|at| at.elapsed() < REJECT_TTL),
+        )
+    });
+    if !has_overlay && !listed && recently_rejected {
+        return;
+    }
+    let active = hwnd == front;
+    // The dock's list changes when something happened: measure in full then.
+    // The watchdog only re-measures a window that actually moved or resized.
+    if has_overlay && !from_dock && quick_check(hwnd, minimized, active, style) {
+        return;
+    }
+    sync_target(hwnd, minimized, active, style, has_overlay);
+    if !has_overlay && !listed {
+        let created = MANAGER.with_borrow(|mgr| mgr.overlays.contains_key(&hwnd));
+        if !created {
+            MANAGER.with_borrow_mut(|mgr| {
+                mgr.rejected.insert(hwnd, Instant::now());
+            });
+        }
+    }
+}
+
+/// The cheap per-tick checks for an overlay that is showing and whose window
+/// has not moved. Returns `false` when a full `sync_target` is needed instead.
+fn quick_check(target: isize, minimized: bool, active: bool, style: Style) -> bool {
+    if minimized {
+        return false;
+    }
+    let Some(state) = MANAGER.with_borrow(|mgr| mgr.overlays.get(&target).copied()) else {
+        return false;
+    };
+    if !state.visible || state.active != active {
+        return false;
+    }
+    let Some(frame) = tracker::visible_rect(target) else {
+        return false;
+    };
+    if !same_rect(frame, state.frame) || !is_eligible_target(target, true) {
+        return false;
+    }
+    // SAFETY: Read-only visibility query on an overlay owned by this thread.
+    if !unsafe { IsWindowVisible(state.overlay).as_bool() } {
+        // Something hid it behind our back: the full path shows it again.
+        return false;
+    }
+    follow_virtual_desktop(HWND(target as *mut _), state.overlay);
+    if let Some(above) = insert_after_for_target(HWND(target as *mut _), state.overlay) {
+        // SAFETY: `state.overlay` is owned by this UI thread.
+        unsafe {
+            let _ = SetWindowPos(
+                state.overlay,
+                Some(above),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+            );
+        }
+    }
+    run_due_resample(target, style);
+    true
+}
+
+fn same_rect(a: RECT, b: RECT) -> bool {
+    a.left == b.left && a.top == b.top && a.right == b.right && a.bottom == b.bottom
+}
+
+/// Index into `OverlayState::bg_cache`.
+fn bg_slot(active: bool) -> usize {
+    usize::from(active)
+}
+
+/// Takes the verifying caption sample that a state change scheduled, once
+/// DWM's active/inactive fade is over.
+fn run_due_resample(target: isize, style: Style) {
+    let Some(mut state) = MANAGER.with_borrow(|mgr| mgr.overlays.get(&target).copied()) else {
+        return;
+    };
+    let Some(due) = state.resample_at else {
+        return;
+    };
+    if Instant::now() < due || !state.visible {
+        return;
+    }
+    let (sampled, live) = sample_caption_bg(target, state.rect, false);
+    let (next, next_live) = resolve_bg(state.bg_color, state.bg_sampled, sampled, live);
+    let changed = next != state.bg_color;
+    state.bg_color = next;
+    state.bg_sampled = next_live;
+    if next_live {
+        state.bg_cache[bg_slot(state.active)] = Some(next);
+    }
+    MANAGER.with_borrow_mut(|mgr| {
+        if let Some(slot) = mgr.overlays.get_mut(&target) {
+            slot.bg_color = state.bg_color;
+            slot.bg_sampled = state.bg_sampled;
+            slot.bg_cache = state.bg_cache;
+            slot.resample_at = None;
+        }
+    });
+    if changed {
+        render_overlay(&state, style);
+    }
+}
+
+/// Top-level windows that can carry traffic lights, whether or not the dock
+/// lists them. Only the cheap checks happen here; `is_eligible_target` does
+/// the rest when an overlay is first made.
+fn discover_windows() -> Vec<isize> {
+    unsafe extern "system" fn collect(hwnd: HWND, list: LPARAM) -> BOOL {
+        // SAFETY: `list` points to the Vec owned by `discover_windows`, alive
+        // for the whole synchronous enumeration.
+        let found = unsafe { &mut *(list.0 as *mut Vec<isize>) };
+        if has_caption_button_group(hwnd) {
+            found.push(hwnd.0 as isize);
+        }
+        true.into()
+    }
+    let mut found: Vec<isize> = Vec::new();
+    // SAFETY: The Vec pointer stays valid until `EnumWindows` returns.
+    unsafe {
+        let _ = EnumWindows(Some(collect), LPARAM(&raw mut found as isize));
+    }
+    found
+}
+
+/// A visible top-level window with a system menu and a minimize or maximize
+/// box: the standard three-button group. Dialogs with only a close button are
+/// left alone, since the overlay always draws all three buttons.
+fn has_caption_button_group(hwnd: HWND) -> bool {
+    // SAFETY: Read-only window queries.
+    unsafe {
+        if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+            return false;
+        }
+        let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+        let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+        if style & WS_CHILD.0 != 0 || ex_style & (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0) != 0 {
+            return false;
+        }
+        style & WS_SYSMENU.0 != 0 && style & (WS_MINIMIZEBOX.0 | WS_MAXIMIZEBOX.0) != 0
+    }
+}
+
+/// Moves the overlay to the virtual desktop its window is on. An overlay is
+/// created on whichever desktop was current, so without this it stayed
+/// behind when its window was moved to, or shown on, another desktop: the
+/// lights vanished for no visible reason.
+fn follow_virtual_desktop(target: HWND, overlay: HWND) {
+    let (manager, failed) = MANAGER.with_borrow(|mgr| (mgr.desktops.clone(), mgr.desktops_failed));
+    let manager = match manager {
+        Some(manager) => manager,
+        None if failed => return,
+        None => {
+            // SAFETY: COM is initialised for this (the UI) thread; a thread
+            // that already did so with another model just reports it.
+            let created = unsafe {
+                let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+                CoCreateInstance::<_, IVirtualDesktopManager>(
+                    &VirtualDesktopManager,
+                    None::<&windows::core::IUnknown>,
+                    CLSCTX_ALL,
+                )
+            };
+            match created {
+                Ok(manager) => {
+                    MANAGER.with_borrow_mut(|mgr| mgr.desktops = Some(manager.clone()));
+                    manager
+                }
+                Err(_) => {
+                    MANAGER.with_borrow_mut(|mgr| mgr.desktops_failed = true);
+                    return;
+                }
+            }
+        }
+    };
+    // SAFETY: Both handles are windows; the service only reads or moves them.
+    unsafe {
+        let Ok(wanted) = manager.GetWindowDesktopId(target) else {
+            return;
+        };
+        if manager
+            .GetWindowDesktopId(overlay)
+            .is_ok_and(|current| current == wanted)
+        {
+            return;
+        }
+        let _ = manager.MoveWindowToDesktop(overlay, &wanted);
     }
 }
 
@@ -377,10 +681,14 @@ pub fn on_window_redraw(hwnd: isize) {
         let color_changed = next_bg != state.bg_color;
         state.bg_color = next_bg;
         state.bg_sampled = sampled_live;
+        if sampled_live {
+            state.bg_cache[bg_slot(state.active)] = Some(next_bg);
+        }
         MANAGER.with_borrow_mut(|mgr| {
             if let Some(slot) = mgr.overlays.get_mut(&hwnd) {
                 slot.bg_color = next_bg;
                 slot.bg_sampled = sampled_live;
+                slot.bg_cache = state.bg_cache;
             }
         });
         if color_changed {
@@ -398,6 +706,8 @@ pub fn on_theme_changed() {
         }
         for state in mgr.overlays.values_mut() {
             state.bg_sampled = false;
+            state.bg_cache = [None, None];
+            state.resample_at = None;
         }
         let targets: Vec<isize> = mgr.overlays.keys().copied().collect();
         (true, mgr.style, targets)
@@ -413,8 +723,10 @@ pub fn on_theme_changed() {
 
 /// Destroys every overlay window cleanly (called on dock exit or disable).
 pub fn stop() {
+    stop_watchdog();
     let hwnds: Vec<HWND> = MANAGER.with_borrow_mut(|mgr| {
         mgr.by_overlay.clear();
+        mgr.rejected.clear();
         mgr.overlays.drain().map(|(_, s)| s.overlay).collect()
     });
     for hwnd in hwnds {
@@ -484,6 +796,9 @@ fn sync_target(target: isize, minimized: bool, active: bool, style: Style, fast_
                 tracking_leave: false,
                 missed_syncs: 0,
                 unsampled_syncs: 0,
+                bg_cache: [None, None],
+                resample_at: None,
+                frame: geom.frame,
             };
             MANAGER.with_borrow_mut(|mgr| {
                 mgr.by_overlay.insert(overlay.0 as isize, target);
@@ -498,27 +813,50 @@ fn sync_target(target: isize, minimized: bool, active: bool, style: Style, fast_
         state.rect.bottom - state.rect.top,
     );
     let new_size = (geom.width(), geom.height());
-    let size_changed = prev_size != new_size
-        || (state.scale - geom.scale).abs() > 0.01
-        || state.maximized != geom.maximized;
+    // A different frame colour can only come from a different scale or a
+    // maximize/restore. Plain resizing used to re-sample on every step, and
+    // whatever tabs or icons sat next to the buttons at that moment flipped
+    // the "dominant" colour back and forth.
+    let layout_changed =
+        (state.scale - geom.scale).abs() > 0.01 || state.maximized != geom.maximized;
+    let size_changed = prev_size != new_size || layout_changed;
     let pos_changed = state.rect.left != geom.rect.left || state.rect.top != geom.rect.top;
     let active_changed = state.active != active;
-    let need_sample = !state.bg_sampled || active_changed || size_changed;
+    let mut need_sample = !state.bg_sampled || layout_changed;
     let mut color_changed = false;
+
+    if active_changed {
+        // Reuse what this window looked like in the new state; sampling now
+        // would read the title bar in the middle of DWM's fade. The delayed
+        // sample below confirms (or corrects) it afterwards.
+        match state.bg_cache[bg_slot(active)] {
+            Some(cached) => {
+                color_changed = cached != state.bg_color;
+                state.bg_color = cached;
+                state.bg_sampled = true;
+            }
+            None => need_sample = true,
+        }
+        state.resample_at = Some(Instant::now() + RESAMPLE_DELAY);
+    }
 
     if need_sample {
         let (sampled_bg, sampled_now) = sample_caption_bg(target, geom.rect, !state.visible);
         // A failed or noisy sample must never overwrite a good live color.
         let (next_bg, sampled_live) =
             resolve_bg(state.bg_color, state.bg_sampled, sampled_bg, sampled_now);
-        color_changed = next_bg != state.bg_color;
+        color_changed |= next_bg != state.bg_color;
         state.bg_color = next_bg;
         state.bg_sampled = sampled_live;
+    }
+    if state.bg_sampled {
+        state.bg_cache[bg_slot(active)] = Some(state.bg_color);
     }
 
     let need_render = !state.visible || size_changed || active_changed || color_changed;
 
     state.rect = geom.rect;
+    state.frame = geom.frame;
     state.scale = geom.scale;
     state.maximized = geom.maximized;
     state.active = active;
@@ -537,11 +875,14 @@ fn sync_target(target: isize, minimized: bool, active: bool, style: Style, fast_
     MANAGER.with_borrow_mut(|mgr| {
         if let Some(slot) = mgr.overlays.get_mut(&target) {
             slot.rect = state.rect;
+            slot.frame = state.frame;
             slot.scale = state.scale;
             slot.maximized = state.maximized;
             slot.active = state.active;
             slot.bg_color = state.bg_color;
             slot.bg_sampled = state.bg_sampled;
+            slot.bg_cache = state.bg_cache;
+            slot.resample_at = state.resample_at;
             slot.unsampled_syncs = state.unsampled_syncs;
         }
     });
@@ -553,8 +894,12 @@ fn sync_target(target: isize, minimized: bool, active: bool, style: Style, fast_
         render_overlay(&state, style);
     }
 
+    follow_virtual_desktop(HWND(target as *mut _), state.overlay);
     let above = insert_after_for_target(HWND(target as *mut _), state.overlay);
-    let was_visible = state.visible;
+    // Trust the window, not our flag: if something hid the overlay, a flag
+    // that still said "visible" meant it was never shown again.
+    // SAFETY: Read-only visibility query on an overlay owned by this thread.
+    let was_visible = state.visible && unsafe { IsWindowVisible(state.overlay).as_bool() };
     let need_z = above.is_some();
     if was_visible && !size_changed && !pos_changed && !need_z {
         return;
@@ -623,28 +968,49 @@ fn update_target_state(target: isize, active: bool, style: Style) {
         return;
     }
     let active_changed = state.active != active;
-    let (next_bg, sampled_live) = if active_changed || !state.bg_sampled {
+    let before = state.bg_color;
+    if active_changed {
+        match state.bg_cache[bg_slot(active)] {
+            // Known colour for the new state: use it now; the delayed sample
+            // confirms it once DWM's fade is over.
+            Some(cached) => {
+                state.bg_color = cached;
+                state.bg_sampled = true;
+            }
+            None => {
+                let (sampled_bg, sampled_now) = sample_caption_bg(target, state.rect, false);
+                let (next_bg, sampled_live) =
+                    resolve_bg(state.bg_color, state.bg_sampled, sampled_bg, sampled_now);
+                state.bg_color = next_bg;
+                state.bg_sampled = sampled_live;
+            }
+        }
+        state.resample_at = Some(Instant::now() + RESAMPLE_DELAY);
+    } else if !state.bg_sampled {
         let (sampled_bg, sampled_now) = sample_caption_bg(target, state.rect, false);
-        resolve_bg(state.bg_color, state.bg_sampled, sampled_bg, sampled_now)
-    } else {
-        (state.bg_color, state.bg_sampled)
-    };
-    let color_changed = next_bg != state.bg_color;
-    if active_changed || color_changed || state.bg_sampled != sampled_live {
-        state.active = active;
+        let (next_bg, sampled_live) =
+            resolve_bg(state.bg_color, state.bg_sampled, sampled_bg, sampled_now);
         state.bg_color = next_bg;
         state.bg_sampled = sampled_live;
-        MANAGER.with_borrow_mut(|mgr| {
-            if let Some(slot) = mgr.overlays.get_mut(&target) {
-                slot.active = active;
-                slot.bg_color = next_bg;
-                slot.bg_sampled = sampled_live;
-            }
-        });
-        if active_changed || color_changed {
-            render_overlay(&state, style);
-        }
     }
+    state.active = active;
+    if state.bg_sampled {
+        state.bg_cache[bg_slot(active)] = Some(state.bg_color);
+    }
+    let color_changed = state.bg_color != before;
+    MANAGER.with_borrow_mut(|mgr| {
+        if let Some(slot) = mgr.overlays.get_mut(&target) {
+            slot.active = state.active;
+            slot.bg_color = state.bg_color;
+            slot.bg_sampled = state.bg_sampled;
+            slot.bg_cache = state.bg_cache;
+            slot.resample_at = state.resample_at;
+        }
+    });
+    if active_changed || color_changed {
+        render_overlay(&state, style);
+    }
+    follow_virtual_desktop(HWND(target as *mut _), state.overlay);
     if let Some(above) = insert_after_for_target(HWND(target as *mut _), state.overlay) {
         // SAFETY: `state.overlay` is owned by this UI thread.
         unsafe {
@@ -703,9 +1069,14 @@ fn is_eligible_target(target: isize, fast_path: bool) -> bool {
             if pid == 0 || pid == GetCurrentProcessId() {
                 return false;
             }
-            // Skip Muelle Settings, which already draws its own macOS traffic lights.
-            if tracker::process_image(pid).is_some_and(|image| is_muelle_settings(&image)) {
-                return false;
+            match tracker::process_image(pid) {
+                // Elevated or protected processes cannot be queried, and
+                // (UIPI) would ignore the close/minimize/maximize requests the
+                // buttons send: lights that do nothing are worse than none.
+                None => return false,
+                // Muelle Settings already draws its own macOS traffic lights.
+                Some(image) if is_muelle_settings(&image) => return false,
+                Some(_) => {}
             }
         }
         let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
@@ -833,8 +1204,11 @@ fn compute_geometry(target: isize, prev_height: Option<i32>) -> GeometryOutcome 
     let maximized = unsafe { IsZoomed(hwnd).as_bool() };
     let class = window_class(hwnd);
     let (rect, source) = match titlebar_buttons_rect(hwnd, &class, visible, scale) {
-        Some(rect) => (rect, "titlebar"),
-        None => (
+        TitlebarQuery::Rect(rect) => (rect, "titlebar"),
+        // A busy window failed to answer: keep what is on screen rather than
+        // jumping to the fallback measurement and back.
+        TitlebarQuery::Timeout if prev_height.is_some() => return GeometryOutcome::Transient,
+        TitlebarQuery::Timeout | TitlebarQuery::Unusable => (
             fallback_buttons_rect(hwnd, target, &class, visible, scale, maximized, prev_height),
             "fallback",
         ),
@@ -855,17 +1229,30 @@ fn compute_geometry(target: isize, prev_height: Option<i32>) -> GeometryOutcome 
     }
     GeometryOutcome::Ready(OverlayGeometry {
         rect,
+        frame: visible,
         scale,
         maximized,
     })
 }
 
-fn titlebar_buttons_rect(hwnd: HWND, class: &str, visible: RECT, scale: f32) -> Option<RECT> {
+/// What asking a window for its caption buttons gave.
+enum TitlebarQuery {
+    /// The measured button group.
+    Rect(RECT),
+    /// The window answered, but not with a usable button group.
+    Unusable,
+    /// The window did not answer in time (busy or hung). The caller must not
+    /// fall back to a different measurement for that: the two disagree and
+    /// the overlay visibly jumped between them.
+    Timeout,
+}
+
+fn titlebar_buttons_rect(hwnd: HWND, class: &str, visible: RECT, scale: f32) -> TitlebarQuery {
     // Win11 File Explorer, Chromium/Electron apps, and Windows Terminal draw
     // custom caption buttons where `WM_GETTITLEBARINFOEX` either lies or is
     // shorter than the rendered hover strip. Use our calibrated geometry for them.
     if is_custom_chrome_class(class) {
-        return None;
+        return TitlebarQuery::Unusable;
     }
     let mut info = TITLEBARINFOEX {
         cbSize: size_of::<TITLEBARINFOEX>() as u32,
@@ -886,7 +1273,7 @@ fn titlebar_buttons_rect(hwnd: HWND, class: &str, visible: RECT, scale: f32) -> 
         )
     };
     if ok.0 == 0 {
-        return None;
+        return TitlebarQuery::Timeout;
     }
     let min_r = info.rgrect[CCHILDREN_MINIMIZE];
     let max_r = info.rgrect[CCHILDREN_MAXIMIZE];
@@ -906,11 +1293,13 @@ fn titlebar_buttons_rect(hwnd: HWND, class: &str, visible: RECT, scale: f32) -> 
             });
         }
     }
-    let u = union?;
+    let Some(u) = union else {
+        return TitlebarQuery::Unusable;
+    };
     let w = (u.right - u.left) as f32;
     let h = (u.bottom - u.top) as f32;
     if w < 60.0 * scale || w > 220.0 * scale || h < 18.0 * scale || h > 56.0 * scale {
-        return None;
+        return TitlebarQuery::Unusable;
     }
     // Verify the buttons actually sit in the top-right band of the visible frame.
     if u.top < visible.top - 4
@@ -918,20 +1307,19 @@ fn titlebar_buttons_rect(hwnd: HWND, class: &str, visible: RECT, scale: f32) -> 
         || u.right < visible.right - (30.0 * scale) as i32
         || u.right > visible.right + 4
     {
-        return None;
+        return TitlebarQuery::Unusable;
     }
     // Clamp strictly inside the visible frame and anchor top cleanly near the
     // visible frame edge so no gap or strip peeks above the buttons.
     let pad = 1;
     let top = (u.top - pad).min(visible.top + 2).max(visible.top);
     let bottom = (u.bottom + pad).min(visible.bottom);
-    let rect = RECT {
+    TitlebarQuery::Rect(RECT {
         left: (u.left - pad).max(visible.left),
         top,
         right: (u.right + pad).min(visible.right),
         bottom,
-    };
-    Some(rect)
+    })
 }
 
 fn is_custom_chrome_class(class: &str) -> bool {
@@ -1871,5 +2259,42 @@ mod tests {
         assert!((pixels[(h - 1) * w] >> 24) < 32);
         // Past the fade width (under the native caption buttons), fully opaque.
         assert_eq!(pixels[(h - 1) * w + 20] >> 24, 255);
+    }
+
+    #[test]
+    fn caption_colour_slots_keep_active_and_inactive_apart() {
+        assert_ne!(bg_slot(true), bg_slot(false));
+        let mut cache: [Option<[u8; 3]>; 2] = [None, None];
+        cache[bg_slot(true)] = Some([32, 32, 32]);
+        assert_eq!(cache[bg_slot(false)], None);
+        assert_eq!(cache[bg_slot(true)], Some([32, 32, 32]));
+    }
+
+    #[test]
+    fn a_live_colour_survives_fallbacks_and_noise_but_not_real_changes() {
+        let live = [32, 32, 32];
+        // A fallback (not sampled live) never replaces a live colour.
+        assert_eq!(resolve_bg(live, true, [243, 243, 243], false), (live, true));
+        // Noise below the hysteresis is ignored.
+        assert_eq!(resolve_bg(live, true, [36, 33, 32], true), (live, true));
+        // A real change (a theme switch) is accepted.
+        let light = [243, 243, 243];
+        assert_eq!(resolve_bg(live, true, light, true), (light, true));
+        // Without a live colour yet, anything is better than nothing.
+        assert_eq!(resolve_bg(live, false, light, false), (light, false));
+    }
+
+    #[test]
+    fn rect_comparison_sees_every_edge() {
+        let a = RECT { left: 1, top: 2, right: 30, bottom: 40 };
+        assert!(same_rect(a, a));
+        for moved in [
+            RECT { left: 2, ..a },
+            RECT { top: 3, ..a },
+            RECT { right: 31, ..a },
+            RECT { bottom: 41, ..a },
+        ] {
+            assert!(!same_rect(a, moved));
+        }
     }
 }
