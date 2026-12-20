@@ -503,39 +503,16 @@ impl MultiWindowView {
         let layers = root.Children()?;
         let width = (self.layout.bounds.right - self.layout.bounds.left) as f32;
         let height = (self.layout.bounds.bottom - self.layout.bounds.top) as f32;
-        let glass_strength = f32::from(self.style.glass_strength.min(100)) / 100.0;
-        let panel_theme = if self.style.glass {
-            self.theme.with_preview_glass(glass_strength)
-        } else {
-            self.theme
-        };
-        let panel_radius = 18.0 * self.scale;
-        let panel = panel_theme.panel(
+        let panel = self.theme.panel(
             gfx,
             Vector2 {
                 X: width,
                 Y: height,
             },
-            panel_radius,
+            18.0 * self.scale,
             self.scale,
         )?;
         layers.InsertAtTop(&panel)?;
-        if self.style.glass && glass_strength > 0.0 {
-            let panel_sheen = gfx.glass_sheen_brush(
-                width.round().max(1.0) as u32,
-                height.round().max(1.0) as u32,
-                panel_radius,
-                glass_strength,
-                self.theme.light,
-            )?;
-            let gloss = c.CreateSpriteVisual()?;
-            gloss.SetSize(Vector2 {
-                X: width,
-                Y: height,
-            })?;
-            gloss.SetBrush(&panel_sheen)?;
-            layers.InsertAtTop(&gloss)?;
-        }
         let ink = if self.theme.light {
             Ink::Dark
         } else {
@@ -584,7 +561,7 @@ impl MultiWindowView {
             // Glass cards let more of the blurred panel through.
             let body_alpha = |base: f32| -> u8 {
                 if self.style.glass {
-                    (base * (1.0 - 0.55 * strength)).round().clamp(8.0, 255.0) as u8
+                    (base * (1.0 - 0.35 * strength)).round() as u8
                 } else {
                     base as u8
                 }
