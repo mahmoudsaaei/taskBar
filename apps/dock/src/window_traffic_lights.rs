@@ -200,6 +200,9 @@ thread_local! {
 /// Updates the enabled state and button geometry from config.
 /// When disabled, destroys all live overlay windows immediately.
 pub fn set_style(enabled: bool, diameter: u8, spacing: u8) {
+    debug_log(&format!(
+        "set_style enabled={enabled} diameter={diameter} spacing={spacing}"
+    ));
     let next = Style {
         enabled,
         diameter: diameter.clamp(10, 20),
@@ -449,6 +452,7 @@ fn sync_target(target: isize, minimized: bool, active: bool, style: Style, fast_
                 Some(state.overlay)
             });
             if let Some(overlay) = overlay {
+                debug_log(&format!("overlay hidden for {target:#x} (minimized={minimized})"));
                 hide_hwnd(overlay);
             }
             return;
@@ -460,8 +464,10 @@ fn sync_target(target: isize, minimized: bool, active: bool, style: Style, fast_
         Some(s) => s,
         None => {
             let Some(overlay) = create_overlay_window() else {
+                debug_log(&format!("create_overlay_window failed for {target:#x}"));
                 return;
             };
+            debug_log(&format!("overlay created for {target:#x}"));
             let (initial_bg, sampled_live) = sample_caption_bg(target, geom.rect, true);
             let created = OverlayState {
                 overlay,
@@ -771,6 +777,20 @@ fn is_fullscreen_window(hwnd: HWND) -> bool {
     }
 }
 
+/// Appends one diagnostic line to `%TEMP%\\muelle_traffic_lights.log`.
+/// Best effort: failures are ignored.
+fn debug_log(line: &str) {
+    use std::io::Write;
+    let path = std::env::temp_dir().join("muelle_traffic_lights.log");
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let _ = writeln!(file, "{line}");
+    }
+}
+
 fn window_scale(hwnd: HWND) -> f32 {
     // SAFETY: Read-only DPI queries.
     unsafe {
@@ -812,8 +832,23 @@ fn compute_geometry(target: isize, prev_height: Option<i32>) -> GeometryOutcome 
     // SAFETY: Read-only maximize query.
     let maximized = unsafe { IsZoomed(hwnd).as_bool() };
     let class = window_class(hwnd);
-    let rect = titlebar_buttons_rect(hwnd, &class, visible, scale)
-        .unwrap_or_else(|| fallback_buttons_rect(hwnd, target, &class, visible, scale, maximized, prev_height));
+    let (rect, source) = match titlebar_buttons_rect(hwnd, &class, visible, scale) {
+        Some(rect) => (rect, "titlebar"),
+        None => (
+            fallback_buttons_rect(hwnd, target, &class, visible, scale, maximized, prev_height),
+            "fallback",
+        ),
+    };
+
+    // Diagnostics: one line whenever the overlay height changes (new overlay,
+    // resize, maximize), to see exactly what was measured for each app.
+    if prev_height != Some(rect.bottom - rect.top) {
+        debug_log(&format!(
+            "traffic lights: class={class} via={source} scale={scale:.2} maximized={maximized} \
+             window={visible:?} overlay={rect:?} height={}",
+            rect.bottom - rect.top
+        ));
+    }
 
     if rect.right <= rect.left || rect.bottom <= rect.top {
         return GeometryOutcome::Transient;
