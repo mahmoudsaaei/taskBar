@@ -87,6 +87,7 @@ pub(super) unsafe extern "system" fn on_win_event(
         // Restored from outside the dock (Alt+Tab, the app itself): no shell
         // hook reports it, and a window the dock still thought minimized kept
         // its thumbnail and skipped the genie on its next minimize.
+        crate::window_traffic_lights::on_minimize_end(hwnd.0 as isize);
         with_app("restaurar", App::sync);
     } else if event == EVENT_SYSTEM_FOREGROUND {
         if taskbar::is_exposed(hwnd) {

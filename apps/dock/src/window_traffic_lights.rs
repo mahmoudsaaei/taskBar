@@ -101,7 +101,7 @@ const MIN_TARGET_HEIGHT: f32 = 100.0;
 const MAX_MISSED_SYNCS: u8 = 3;
 /// Number of `sync` passes to wait for a live caption-color sample before an
 /// overlay is first shown with a theme-fallback color.
-const MAX_UNSAMPLED_SYNCS: u8 = 3;
+const MAX_UNSAMPLED_SYNCS: u8 = 10;
 /// A new live-sampled background must differ from the current one by at least
 /// this much (sum of channel deltas) before it replaces it. Absorbs Mica /
 /// acrylic gradients and anti-aliasing noise that otherwise cause color flicker.
@@ -110,6 +110,12 @@ const BG_HYSTERESIS: i32 = 12;
 const MAX_ZORDER_WALK: usize = 4096;
 /// How often the watchdog re-checks every overlay (and looks for new windows).
 const WATCHDOG_MS: u32 = 500;
+/// The faster cadence used for a moment after a window is restored or while an
+/// overlay waits for its first colour sample, so the lights come back at once
+/// instead of up to a second and a half later.
+const FAST_WATCHDOG_MS: u32 = 100;
+/// How long the faster cadence lasts after it was asked for.
+const FAST_WINDOW: Duration = Duration::from_millis(2500);
 /// A window that gets a new active/inactive state is sampled again this long
 /// afterwards, once DWM has finished fading its title bar between the two
 /// colours. Sampling at the instant of the change read the old colour.
@@ -223,6 +229,10 @@ struct Manager {
     foreground: isize,
     /// Thread timer of the watchdog; zero when it is not running.
     timer: usize,
+    /// Current period of that timer, in milliseconds.
+    watchdog_ms: u32,
+    /// Until when the watchdog runs at `FAST_WATCHDOG_MS`.
+    fast_until: Option<Instant>,
     /// Windows the watchdog found but could not give an overlay, and when.
     rejected: HashMap<isize, Instant>,
     /// Shell service that says which virtual desktop a window lives on.
@@ -292,12 +302,53 @@ fn start_watchdog() {
     // from the dock's message loop, never concurrently with other dock code.
     let id = unsafe { SetTimer(None, 0, WATCHDOG_MS, Some(watchdog_proc)) };
     if id != 0 {
-        MANAGER.with_borrow_mut(|mgr| mgr.timer = id);
+        MANAGER.with_borrow_mut(|mgr| {
+            mgr.timer = id;
+            mgr.watchdog_ms = WATCHDOG_MS;
+        });
+    }
+}
+
+/// Changes the watchdog's period in place (a thread timer with the same id is
+/// replaced, not duplicated).
+fn set_watchdog_interval(ms: u32) {
+    let (timer, current) = MANAGER.with_borrow(|mgr| (mgr.timer, mgr.watchdog_ms));
+    if timer == 0 || current == ms {
+        return;
+    }
+    // SAFETY: Replaces the thread timer started by `start_watchdog`.
+    let id = unsafe { SetTimer(None, timer, ms, Some(watchdog_proc)) };
+    if id != 0 {
+        MANAGER.with_borrow_mut(|mgr| {
+            mgr.timer = id;
+            mgr.watchdog_ms = ms;
+        });
+    }
+}
+
+/// Runs the watchdog fast for a short while: something just changed that the
+/// overlays must catch up with quickly (a restored window, a first sample).
+fn request_fast_watchdog() {
+    let until = Instant::now() + FAST_WINDOW;
+    MANAGER.with_borrow_mut(|mgr| mgr.fast_until = Some(until));
+    set_watchdog_interval(FAST_WATCHDOG_MS);
+}
+
+/// Back to the normal cadence once the fast window is over.
+fn relax_watchdog_if_due() {
+    let due = MANAGER.with_borrow(|mgr| mgr.fast_until.is_some_and(|until| Instant::now() >= until));
+    if due {
+        MANAGER.with_borrow_mut(|mgr| mgr.fast_until = None);
+        set_watchdog_interval(WATCHDOG_MS);
     }
 }
 
 fn stop_watchdog() {
-    let id = MANAGER.with_borrow_mut(|mgr| std::mem::take(&mut mgr.timer));
+    let id = MANAGER.with_borrow_mut(|mgr| {
+        mgr.watchdog_ms = 0;
+        mgr.fast_until = None;
+        std::mem::take(&mut mgr.timer)
+    });
     if id != 0 {
         // SAFETY: Kills the thread timer started by `start_watchdog`.
         unsafe {
@@ -334,7 +385,10 @@ fn reconcile(tracked: &[(isize, bool)]) {
         for (&target, state) in mgr.overlays.iter_mut() {
             if !is_live_window(target) {
                 dead.push(target);
-            } else if present.contains(&target) {
+            } else if present.contains(&target) || is_minimized(target) {
+                // A minimized window keeps its (hidden) overlay: destroying it
+                // lost the sampled colours, and the lights came back late and
+                // sometimes in a fallback colour when the window was restored.
                 state.missed_syncs = 0;
             } else {
                 // Not listed this pass: give it a short grace period instead of
@@ -370,6 +424,7 @@ fn reconcile(tracked: &[(isize, bool)]) {
         destroy_hwnd(hwnd);
     }
 
+    relax_watchdog_if_due();
     let from_dock = !tracked.is_empty();
     let mut seen: HashSet<isize> = HashSet::new();
     for &(hwnd, minimized) in tracked {
@@ -632,6 +687,28 @@ pub fn on_location_change(hwnd: isize) {
     sync_target(hwnd, false, hwnd == foreground, style, true);
 }
 
+fn is_minimized(hwnd: isize) -> bool {
+    // SAFETY: Read-only window state query.
+    unsafe { IsIconic(HWND(hwnd as *mut _)).as_bool() }
+}
+
+/// A window was restored from minimized: bring its overlay back now and keep
+/// checking quickly while the restore animation settles.
+pub fn on_minimize_end(hwnd: isize) {
+    let (tracked, style, foreground) = MANAGER.with_borrow(|mgr| {
+        (
+            mgr.style.enabled,
+            mgr.style,
+            mgr.foreground,
+        )
+    });
+    if !tracked {
+        return;
+    }
+    request_fast_watchdog();
+    sync_target(hwnd, false, hwnd == foreground, style, false);
+}
+
 /// Immediately hides the overlay for a window that is about to minimize.
 pub fn on_minimize_start(hwnd: isize) {
     let overlay = MANAGER.with_borrow_mut(|mgr| {
@@ -870,6 +947,7 @@ fn sync_target(target: isize, minimized: bool, active: bool, style: Style, fast_
     } else if !state.visible && state.unsampled_syncs < MAX_UNSAMPLED_SYNCS {
         state.unsampled_syncs += 1;
         hold_back = true;
+        request_fast_watchdog();
     }
 
     MANAGER.with_borrow_mut(|mgr| {
