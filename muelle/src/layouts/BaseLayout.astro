@@ -1,0 +1,255 @@
+---
+import { Font } from "astro:assets";
+import IconSprite from "@/components/ui/IconSprite.astro";
+import { author, organization, site } from "@/data/site";
+import { getBuildDownloadCount } from "@/lib/downloads";
+import "@/styles/global.css";
+
+interface BreadcrumbItem {
+  name: string;
+  href: string;
+}
+
+interface Props {
+  title: string;
+  description: string;
+  /** Error pages: keep them out of the index and skip the product schema. */
+  noindex?: boolean;
+  /** The product schema describes the app, so only the home page carries it. */
+  product?: boolean;
+  /** Optional breadcrumb trail emitted as `BreadcrumbList` JSON-LD. */
+  breadcrumbs?: BreadcrumbItem[];
+  /** Extra JSON-LD nodes for this page, joined into the site graph. */
+  schema?: Record<string, unknown>[];
+}
+
+const {
+  title,
+  description,
+  noindex = false,
+  product = true,
+  breadcrumbs = [],
+  schema: pageSchema = [],
+} = Astro.props;
+const normalizedPath =
+  Astro.url.pathname === "/" ? "/" : Astro.url.pathname.replace(/\/+$/, "");
+const canonical = new URL(normalizedPath, Astro.site ?? site.url);
+const ogImage = site.ogImage ? new URL(site.ogImage, site.url).href : null;
+const appLogo = new URL("/android-chrome-512x512.png", site.url).href;
+const buildDownloadCount = product ? await getBuildDownloadCount() : null;
+
+const home = new URL("/", site.url).href;
+
+const person = {
+  "@type": "Person",
+  "@id": author.id,
+  name: author.name,
+  alternateName: author.shortName,
+  jobTitle: author.role,
+  url: author.profile,
+  homeLocation: { "@type": "Place", name: author.location },
+  sameAs: [author.github, author.x, author.linkedin, author.website],
+  memberOf: { "@id": organization.id },
+};
+
+const publisher = {
+  "@type": "Organization",
+  "@id": organization.id,
+  name: organization.name,
+  url: organization.url,
+  logo: {
+    "@type": "ImageObject",
+    url: appLogo,
+    width: 512,
+    height: 512,
+  },
+  description: organization.description,
+  founder: { "@id": author.id },
+  sameAs: [organization.github],
+};
+
+const website = {
+  "@type": "WebSite",
+  "@id": `${home}#website`,
+  name: site.name,
+  alternateName: ["Muelle Dock", "Muelle macOS Dock for Windows"],
+  description: site.description,
+  url: home,
+  inLanguage: "en",
+  author: { "@id": author.id },
+  publisher: { "@id": organization.id },
+};
+
+const breadcrumbList =
+  breadcrumbs.length > 0
+    ? {
+        "@type": "BreadcrumbList",
+        "@id": `${canonical.href}#breadcrumb`,
+        itemListElement: breadcrumbs.map((crumb, index) => ({
+          "@type": "ListItem",
+          position: index + 1,
+          name: crumb.name,
+          item: new URL(crumb.href, site.url).href,
+        })),
+      }
+    : null;
+
+// Lets search engines and AI assistants extract verified app metadata: price, platform, version, features.
+const app = !product
+  ? null
+  : {
+      "@type": "SoftwareApplication",
+      "@id": `${home}#app`,
+      name: site.name,
+      alternateName: ["Muelle Dock", "Muelle macOS Dock for Windows"],
+      applicationCategory: "UtilitiesApplication",
+      applicationSubCategory: "Desktop enhancement",
+      operatingSystem: "Windows 10, Windows 11",
+      softwareVersion: site.version,
+      fileSize: "2.4MB",
+      softwareRequirements: "Windows 10 version 1903 or later, or Windows 11; 64-bit",
+      description: site.description,
+      keywords: site.keywords.join(", "),
+      url: home,
+      downloadUrl: site.download,
+      installUrl: site.download,
+      releaseNotes: new URL("/changelog", site.url).href,
+      softwareHelp: {
+        "@type": "CreativeWork",
+        url: new URL("/features", site.url).href,
+      },
+      license: `${site.repository}/blob/main/LICENSE`,
+      codeRepository: site.repository,
+      sameAs: [site.repository],
+      image: appLogo,
+      isPartOf: { "@id": `${home}#website` },
+      author: { "@id": author.id },
+      publisher: { "@id": organization.id },
+      maintainer: { "@id": author.id },
+      inLanguage: "en",
+      isAccessibleForFree: true,
+      featureList: [
+        "Native Rust and Win32 dock using ~3.1 MB RAM and 0% CPU when idle",
+        "Smooth hover magnification with customizable icon size, spacing and themes including Liquid Glass",
+        "Genie minimize and restore animation plus optional live minimized window thumbnails",
+        "Optional macOS-style top menu bar with Dynamic Island media controls and audio visualizer",
+        "Spotlight-style quick launcher and file search via Win+S",
+        "Multi-monitor support with intelligent auto-hide and automatic fullscreen hiding",
+        "Folder stacks, drag-and-drop onto apps, Downloads and Recycle Bin",
+        "AI plan usage indicator for Claude Code, Claude Desktop, Codex, OpenCode Go, Gemini CLI, Antigravity and Z.ai",
+        "Reversible guardian process that automatically restores the Windows taskbar on quit or crash",
+        "Zero telemetry, MIT open source, per-user installer requiring no administrator rights",
+      ],
+      offers: {
+        "@type": "Offer",
+        price: "0",
+        priceCurrency: "USD",
+        availability: "https://schema.org/InStock",
+      },
+      ...(buildDownloadCount !== null && {
+        interactionStatistic: {
+          "@type": "InteractionCounter",
+          interactionType: "https://schema.org/DownloadAction",
+          userInteractionCount: buildDownloadCount,
+        },
+      }),
+      ...(ogImage && { screenshot: ogImage }),
+    };
+
+const schema = noindex
+  ? null
+  : {
+      "@context": "https://schema.org",
+      "@graph": [
+        website,
+        person,
+        publisher,
+        ...(app ? [app] : []),
+        ...(breadcrumbList ? [breadcrumbList] : []),
+        ...pageSchema,
+      ],
+    };
+---
+
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="color-scheme" content="light dark" />
+    <meta name="google-site-verification" content="MNGdMnCWivH5Bkg6WwcT-K_uSRLYkw1-dVJltkWgFPc" />
+    <title>{title}</title>
+    <meta name="description" content={description} />
+    <meta name="author" content={author.name} />
+    <meta
+      name="robots"
+      content={noindex
+        ? "noindex, follow"
+        : "index, follow, max-image-preview:large, max-snippet:-1, max-video-preview:-1"}
+    />
+    {!noindex && <link rel="canonical" href={canonical} />}
+    <link rel="author" href="/about" />
+    <link rel="alternate" type="text/plain" href="/llms.txt" title="LLMs.txt summary for AI assistants" />
+
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content={site.name} />
+    <meta property="og:locale" content={site.locale} />
+    <meta property="og:title" content={title} />
+    <meta property="og:description" content={description} />
+    {!noindex && <meta property="og:url" content={canonical} />}
+    {
+      ogImage && (
+        <>
+          <meta property="og:image" content={ogImage} />
+          <meta property="og:image:secure_url" content={ogImage} />
+          <meta property="og:image:width" content={String(site.ogImageWidth)} />
+          <meta property="og:image:height" content={String(site.ogImageHeight)} />
+          <meta property="og:image:type" content="image/png" />
+          <meta property="og:image:alt" content={`${site.name} - ${site.tagline}`} />
+        </>
+      )
+    }
+
+    <meta name="twitter:card" content={ogImage ? "summary_large_image" : "summary"} />
+    <meta name="twitter:site" content={site.twitterHandle} />
+    <meta name="twitter:creator" content={site.twitterHandle} />
+    <meta name="twitter:title" content={title} />
+    <meta name="twitter:description" content={description} />
+    {
+      ogImage && (
+        <>
+          <meta name="twitter:image" content={ogImage} />
+          <meta name="twitter:image:alt" content={`${site.name} - ${site.tagline}`} />
+        </>
+      )
+    }
+
+    <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+    <link rel="icon" href="/favicon.ico" sizes="any" />
+    <link rel="icon" href="/favicon.webp" type="image/webp" sizes="any" />
+    <link rel="icon" href="/favicon-32x32.png" type="image/png" sizes="32x32" />
+    <link rel="icon" href="/favicon-16x16.png" type="image/png" sizes="16x16" />
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png" sizes="180x180" />
+    <link rel="manifest" href="/site.webmanifest" />
+    <link rel="sitemap" type="application/xml" href="/sitemap-index.xml" />
+
+    <meta name="theme-color" content="#f5f3ec" media="(prefers-color-scheme: light)" />
+    <meta name="theme-color" content="#0c0e0f" media="(prefers-color-scheme: dark)" />
+
+    <meta name="generator" content={Astro.generator} />
+    {schema && <script type="application/ld+json" set:html={JSON.stringify(schema)} />}
+
+    <Font cssVariable="--font-jakarta" preload />
+    <Font cssVariable="--font-jetbrains" />
+  </head>
+  <body>
+    <a
+      href="#main"
+      class="sr-only focus:not-sr-only focus:fixed focus:top-3 focus:left-3 focus:z-[60] focus:squircle-pill focus:bg-primary-gradient focus:px-4 focus:py-2 focus:font-bold focus:text-ink"
+    >
+      Skip to content
+    </a>
+    <IconSprite />
+    <slot />
+  </body>
+</html>

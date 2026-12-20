@@ -1,0 +1,36 @@
+name: Build private Muelle
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: apps/settings/pnpm-lock.yaml
+      - uses: Swatinem/rust-cache@v2
+      - name: Install settings dependencies
+        working-directory: apps/settings
+        run: pnpm install --frozen-lockfile
+      - name: Build unsigned installer (no updater)
+        shell: pwsh
+        run: ./scripts/build-installer.ps1
+      - name: Collect programs
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force out | Out-Null
+          Copy-Item target/release/bundle/nsis/*-setup.exe out/
+          Copy-Item target/release/muelle.exe, target/release/muelle-settings.exe, target/release/muelle_hook.dll out/
+          Get-FileHash out/* -Algorithm SHA256 | Format-Table Hash, Path | Out-String | Write-Host
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Muelle-private
+          path: out/*

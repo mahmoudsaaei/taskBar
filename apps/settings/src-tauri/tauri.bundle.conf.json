@@ -1,0 +1,35 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "bundle": {
+    "active": true,
+    "targets": [
+      "nsis"
+    ],
+    "publisher": "Muelle",
+    "copyright": "Copyright (c) 2026 Muelle contributors",
+    "homepage": "https://github.com/crafter-station/Muelle",
+    "shortDescription": "Dock estilo macOS para Windows",
+    "category": "Utility",
+    "externalBin": [
+      "binaries/muelle"
+    ],
+    "resources": {
+      "binaries/muelle_hook.dll": "muelle_hook.dll"
+    },
+    "windows": {
+      "nsis": {
+        "template": "installer/installer.nsi",
+        "installerHooks": "installer/hooks.nsh",
+        "installMode": "currentUser",
+        "languages": [
+          "English",
+          "Spanish",
+          "French"
+        ],
+        "displayLanguageSelector": false,
+        "installerIcon": "icons/icon.ico"
+      }
+    },
+    "createUpdaterArtifacts": true
+  }
+}

@@ -1,0 +1,41 @@
+[package]
+name = "muelle-settings"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+muelle-config.workspace = true
+muelle-shell.workspace = true
+serde.workspace = true
+tauri = { version = "2", features = [] }
+# A second launch (dock menu, Start menu) focuses the open window instead of
+# opening another one that would save the same settings file.
+tauri-plugin-single-instance = "2"
+# `generate_context!` emits serde_json values for plugin settings.
+serde_json = "1"
+base64 = "0.23"
+png = "0.18"
+# Reuse the Dock's HTTP/TLS stack; instantiated only for an uncached choice.
+reqwest = { version = "0.13", default-features = false, features = ["blocking", "rustls", "system-proxy"] }
+sha2 = "0.10"
+webview2-com = "0.39"
+windows = { workspace = true, features = ["Devices_Geolocation", "Foundation", "Win32_System_Com", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell"] }
+windows-core.workspace = true
+windows-future = "0.3"
+
+[dev-dependencies]
+# Test fixtures expand GitHub's RUNNER~1 temp alias (wallpapers/tests.rs).
+windows = { workspace = true, features = ["Win32_Storage_FileSystem"] }
+
+[features]
+# Serve the bundled front end instead of the Vite dev server. On by default so
+# a plain `cargo build` yields a working app; `tauri dev` turns it off.
+default = ["custom-protocol"]
+custom-protocol = ["tauri/custom-protocol"]

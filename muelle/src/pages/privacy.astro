@@ -1,0 +1,143 @@
+---
+import PolicyPage from "@/components/layout/PolicyPage.astro";
+import { updateManifest } from "@/data/policies";
+import { site } from "@/data/site";
+---
+
+<PolicyPage
+  title="Privacy policy"
+  description="Muelle's optional update, AI usage, weather and wallpaper connections, the data they send, and how to control them."
+  updated="December 1, 2026"
+>
+  <p>
+    Muelle has no user accounts, analytics or telemetry service. Network requests go directly from your computer
+    to the services described below. Those services can see your IP address and normal HTTP request metadata.
+    Weather requests also include an approximate location; AI usage requests include the authentication needed
+    by the corresponding provider. These requests are not sent to a Muelle-operated collection server.
+  </p>
+
+  <h2>1. Update check</h2>
+  <p>
+    When you open Settings, and once a day shortly after you turn on the computer, Muelle asks GitHub
+    whether a newer version exists by downloading{" "}
+    <code>{updateManifest}</code>. Nothing about you or your computer is sent with it; GitHub, like any website, sees
+    your IP address and handles it under the{" "}
+    <a href="https://docs.github.com/site-policy/privacy-policies/github-general-privacy-statement" target="_blank" rel="noopener noreferrer">GitHub privacy statement</a>.
+    When there is one, its installer is downloaded from the same GitHub releases page and
+    installed: by itself if <b>Install updates automatically</b> is on, otherwise when you choose to.
+  </p>
+  <p>To turn it off: Settings → System → <b>Check for updates automatically</b> (or only <b>Install updates automatically</b>, to keep the notice in Settings). You can still check by hand.</p>
+
+  <h2>2. AI provider usage</h2>
+  <p>
+    The menu bar can show available plan limits for Claude Code or verified local Claude Desktop data, Codex,
+    OpenCode Go, Gemini CLI, Antigravity or Z.ai. It checks usage only while a supported client is
+    running. Gemini Pro and Flash quotas are shown as separate model families when the provider
+    supplies them.
+  </p>
+  <ul>
+    <li>
+      If Claude Code cannot supply a quota and Claude Desktop is open, Muelle can read Desktop's
+      saved quota observations and local account identifiers. It accepts only matching account and
+      organization metadata and observations no older than 20 minutes. This fallback sends no requests,
+      decrypts no credentials, reads no conversations and changes none of Claude's files.
+    </li>
+    <li>
+      It reads the sign-in that each command-line client already stores on your computer: Claude Code,
+      Codex, OpenCode, Gemini CLI, Antigravity or Z.ai. Muelle never decrypts other
+      apps' stored secrets or reads their databases, and does not save or change these credentials.
+    </li>
+    <li>
+      With that sign-in it asks the corresponding provider for available limits every five minutes while the indicator is visible, or when you press Refresh:
+      Anthropic, OpenAI, OpenCode, Google or Z.ai (including its BigModel endpoint when applicable).
+      Authentication and account/project identifiers needed for a quota request go only to their corresponding provider.
+      Antigravity usage is read from its authenticated local service on <code>127.0.0.1</code>.
+      Percentages and reset times stay in memory and are shown in the menu bar.
+    </li>
+    <li>
+      For Codex it may instead read the latest limits that Codex itself writes at the end of its session files
+      (<code>.codex\sessions</code>), without contacting anyone. It reads only those figures.
+    </li>
+    <li>
+      Each provider handles its requests under its own policy, including{" "}
+      <a href="https://www.anthropic.com/legal/privacy" target="_blank" rel="noopener noreferrer">Anthropic privacy policy</a>,{" "}
+      <a href="https://openai.com/policies/privacy-policy/" target="_blank" rel="noopener noreferrer">OpenAI privacy policy</a>,{" "}
+      <a href="https://docs.github.com/en/site-policy/privacy-policies/github-general-privacy-statement" target="_blank" rel="noopener noreferrer">GitHub privacy statement</a>, and{" "}
+      <a href="https://policies.google.com/privacy" target="_blank" rel="noopener noreferrer">Google privacy policy</a>,{" "}
+      <a href="https://opencode.ai/legal/privacy-policy" target="_blank" rel="noopener noreferrer">OpenCode privacy policy</a>, and{" "}
+      <a href="https://docs.z.ai/legal-agreement/privacy-policy" target="_blank" rel="noopener noreferrer">Z.ai privacy policy</a>.
+    </li>
+  </ul>
+  <p>To turn it off: Settings → Menu bar → <b>Show AI provider usage</b>.</p>
+
+  <h2>3. Weather and city lookup</h2>
+  <p>
+    Weather is enabled by default in new configurations. Forecasts are requested from Open-Meteo, with MET Norway
+    as a fallback for temporary failures, only after
+    a selected city or a position obtained from Windows with your permission is available. Existing disabled
+    preferences remain disabled. Coordinates sent to weather
+    and city lookup services are rounded to two decimal places. This is an approximate location, not anonymous data.
+  </p>
+  <p>
+    Searching for a city sends the city name and interface language to Open-Meteo's geocoding service.
+    After you authorize an automatic location lookup, BigDataCloud may receive the rounded coordinates and
+    language to resolve the city name. The saved location and city name are reused; Muelle does not continuously
+    track your position or use IP geolocation as a fallback.
+  </p>
+  <p>
+    Forecasts are cached and refreshed at bounded intervals while weather is enabled. Turning it off in
+    Settings → Dock → <b>Show weather</b> stops background weather updates. MET Norway receives the same rounded
+    coordinates only when needed as a fallback; requests include Muelle's name/version and public project URL.
+    A bounded local cache stores up to four approximate locations, their time zones and fallback forecasts to
+    respect the provider's caching intervals across restarts. Failed providers are paused independently.
+    Neither provider receives your Windows account name or precise Windows location. See the{" "}
+    <a href="https://open-meteo.com/en/terms" target="_blank" rel="noopener noreferrer">Open-Meteo terms and privacy policy</a>{" "}
+    <a href="https://docs.api.met.no/doc/TermsOfService" target="_blank" rel="noopener noreferrer">MET Norway terms and privacy information</a>{" "}
+    and <a href="https://www.bigdatacloud.com/privacy-and-cookie-policy" target="_blank" rel="noopener noreferrer">BigDataCloud privacy policy</a>.
+    Weather data is provided by Open-Meteo and based on data from MET Norway under CC BY 4.0;
+    fallback daily summaries are derived from the available forecast samples. City search uses GeoNames data.
+  </p>
+
+  <h2>4. Wallpaper gallery</h2>
+  <p>
+    Gallery previews are bundled with Settings. Selecting a wallpaper downloads its full-size image from this
+    project's GitHub repository, caches it locally and sets it as your Windows background. GitHub receives the
+    requested image URL and normal request metadata, not a copy of your existing wallpaper or other files.
+    Opening the gallery does not download full-size images. Selecting an image downloads that original;
+    enabling automatic changes downloads and verifies the gallery once, then Windows rotates the cached images offline.
+    This option is off by default and continues when Muelle is closed. Turning it off keeps the current background.
+  </p>
+
+  <h2>During installation</h2>
+  <p>
+    The interactive installer shows a summary of these connections and a link to this policy. On a fresh installation,
+    you can disable automatic update checks, AI usage and weather before Muelle starts. Weather needs a city or Windows location permission;
+    wallpaper downloads require selecting an image or enabling automatic gallery changes. Updates preserve your existing settings. Silent installations
+    preserve an existing configuration or use the normal defaults; administrators can preconfigure network features
+    in <code>%APPDATA%\Muelle\config.json</code>.
+  </p>
+
+  <h2>What stays on your computer</h2>
+  <ul>
+    <li><code>%APPDATA%\Muelle\config.json</code>: your settings and the apps you pinned.</li>
+    <li><code>%LOCALAPPDATA%\Muelle</code>: caches such as app icons, weather and downloaded wallpapers.</li>
+    <li><code>%LOCALAPPDATA%\Muelle Wallpapers</code>: verified images chosen for Windows' slideshow. These remain after uninstalling so your background keeps working.</li>
+  </ul>
+  <p>
+    To show what is on screen (open windows, their icons, network and volume status, and whether an app is using the
+    microphone or camera, for the menu bar), Muelle asks Windows itself; none of it leaves your computer. Uninstalling removes the cache, and optionally your settings.
+  </p>
+
+  <h2>This website</h2>
+  <p>
+    The site is hosted on Vercel and uses no cookies, analytics or trackers. Vercel may keep standard server logs (such
+    as IP addresses) under the{" "}
+    <a href="https://vercel.com/legal/privacy-policy" target="_blank" rel="noopener noreferrer">Vercel privacy policy</a>.
+    Downloads come from <a href={site.releases} target="_blank" rel="noopener noreferrer">GitHub Releases</a>.
+  </p>
+
+  <h2>Questions</h2>
+  <p>
+    <a href={site.issues} target="_blank" rel="noopener noreferrer">Open an issue on GitHub</a>.
+  </p>
+</PolicyPage>

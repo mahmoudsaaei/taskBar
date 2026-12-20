@@ -1,0 +1,78 @@
+<!doctype html>
+<html data-theme="dark">
+<head>
+<meta charset="utf-8" />
+<link rel="stylesheet" href="capture/app.css" />
+<style>
+html, body { margin: 0 !important; background: #050404 !important; overflow: hidden !important; }
+#stage { position: fixed; inset: 0; overflow: hidden; background: #070605; }
+.dof-layer { position: absolute; inset: 0; }
+.cam-wrap { position: absolute; inset: 0; perspective-origin: 50% 50%; }
+.cam-rig { position: absolute; left: 0; top: 0; width: 0; height: 0; transform-style: preserve-3d; }
+.scene-node { position: absolute; left: 0; top: 0; display: none; transform-style: preserve-3d; }
+.scene-zoom { position: relative; transform-style: preserve-3d; }
+.scene-zoom > div:first-child { border-radius: 14px; }
+.scene-node *, .scene-node *::before, .scene-node *::after { animation: none !important; transition: none !important; }
+
+#fx-light, #fx-sheen, #fx-vig, #grain { position: absolute; inset: 0; pointer-events: none; }
+#fx-sheen { mix-blend-mode: screen; opacity: 0.9; }
+#grain { width: 100%; height: 100%; opacity: 0.026; mix-blend-mode: soft-light; }
+
+#hud-keys {
+  position: absolute; left: 64px; bottom: 56px; z-index: 40;
+  display: flex; align-items: center; gap: 10px;
+  pointer-events: none; opacity: 0;
+}
+#hud-keys .keycap {
+  display: inline-flex; align-items: center; justify-content: center;
+  min-width: 56px; height: 56px; padding: 0 16px; border-radius: 13px;
+  background: rgba(20, 18, 16, 0.82);
+  border: 1px solid rgba(255, 245, 232, 0.18);
+  box-shadow: 0 12px 30px rgba(0, 0, 0, 0.55), inset 0 1px 0 rgba(255, 255, 255, 0.14);
+  color: #ece6dc; font-size: 26px; font-weight: 500;
+}
+#hud-keys .keycap.pressed {
+  border-color: rgba(255, 90, 31, 0.72);
+  color: #ff5a1f;
+  transform: translateY(2px) scale(0.97);
+}
+#hud-keys .hud-label {
+  margin-left: 8px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 16px; letter-spacing: 0.04em; text-transform: uppercase;
+  color: rgba(236, 230, 220, 0.72);
+}
+
+#endcard {
+  position: absolute; inset: 0; display: none;
+  background: radial-gradient(ellipse 70% 60% at 50% 45%, #191613 0%, #0e0d0c 100%);
+  color: var(--foreground, #ece6dc);
+  flex-direction: column; align-items: center; justify-content: center;
+}
+#endcard .lockup { font-size: 148px; line-height: 1; letter-spacing: -0.06em; font-weight: 700; }
+#endcard .title { font-size: 68px; line-height: 1.08; margin-top: 44px; letter-spacing: -0.025em; font-weight: 500; }
+#endcard .url { margin-top: 34px; font-size: 36px; opacity: 0.88; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+</style>
+<script src="capture/data.js"></script>
+</head>
+<body>
+<div id="stage">
+  <div class="dof-layer" id="L0"></div>
+  <div class="dof-layer" id="L1"></div>
+  <div class="dof-layer" id="L2"></div>
+  <div id="fx-light"></div>
+  <div id="fx-sheen"></div>
+  <div id="fx-vig"></div>
+  <div id="hud-keys"></div>
+  <div id="endcard">
+    <div data-k="end-logo"></div>
+    <div class="title" data-k="end-title">Product</div>
+    <div class="url" data-k="end-url">example.com</div>
+  </div>
+  <canvas id="grain" width="1920" height="1080"></canvas>
+</div>
+<script src="scripts/camera.js"></script>
+<script src="project.js"></script>
+<script src="scripts/timeline.js"></script>
+</body>
+</html>

@@ -1,0 +1,15 @@
+{
+  "name": "Muelle — macOS Dock for Windows",
+  "short_name": "Muelle",
+  "description": "Free, open-source macOS dock for Windows 11 and 10, built in Rust.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "lang": "en",
+  "theme_color": "#0c0e0f",
+  "background_color": "#f5f3ec",
+  "icons": [
+    { "src": "/android-chrome-192x192.png", "sizes": "192x192", "type": "image/png" },
+    { "src": "/android-chrome-512x512.png", "sizes": "512x512", "type": "image/png" }
+  ]
+}

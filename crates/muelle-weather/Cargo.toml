@@ -1,0 +1,17 @@
+[package]
+name = "muelle-weather"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+chrono-tz = "0.10"
+reqwest = { version = "0.13", default-features = false, features = ["blocking", "gzip", "rustls", "system-proxy"] }
+serde.workspace = true
+serde_json = "1"
+thiserror.workspace = true

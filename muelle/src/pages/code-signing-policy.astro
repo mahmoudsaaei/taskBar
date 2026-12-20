@@ -1,0 +1,81 @@
+---
+import PolicyPage from "@/components/layout/PolicyPage.astro";
+import { signingCredit, signingTeam } from "@/data/policies";
+import { site } from "@/data/site";
+
+const roles = [
+  { title: "Committers and reviewers", people: signingTeam.committers, note: "may change the code; changes from anyone else are reviewed in a pull request first." },
+  { title: "Approvers", people: signingTeam.approvers, note: "approve each signing request by hand before a release is signed." },
+];
+---
+
+<PolicyPage
+  title="Code signing policy"
+  description="Muelle's signing process, its current status, who approves signing requests, and what a signature does and does not guarantee."
+  updated="November 28, 2026"
+>
+  <p>
+    Test signing has completed for Muelle's application binaries and installer. Production signing has been
+    requested and still requires SignPath's review and production certificate activation. Completed test-signing
+    requests do not make a public release production-signed. Check the digital signature of the specific installer
+    you download; the updater's <code>.sig</code> file is a separate signature.
+  </p>
+  <p>
+    {signingCredit} Muelle has prepared a release workflow integration with the{" "}
+    <a href="https://signpath.org" target="_blank" rel="noopener noreferrer">SignPath Foundation</a> program for open
+    source projects. Public signed releases require the production signing policy, manual approval and successful
+    signature verification. Test artifacts are kept separate from releases and updater metadata.
+  </p>
+
+  <h2>What gets signed when SignPath is enabled</h2>
+  <ul>
+    <li>
+      The installer (<code>Muelle-Setup.exe</code>) and the two programs it installs
+      (<code>muelle.exe</code>, the dock, and <code>muelle-settings.exe</code>, Settings), built by the project's own{" "}
+      <a href={`${site.repository}/blob/main/.github/workflows/release.yml`} target="_blank" rel="noopener noreferrer">release workflow</a>{" "}
+      on GitHub-hosted runners, from the public source code in{" "}
+      <a href={site.repository} target="_blank" rel="noopener noreferrer">{site.repository.replace("https://", "")}</a>.
+    </li>
+    <li>Nothing built on a personal computer, and no third-party program is signed under this certificate.</li>
+    <li>The artifact configurations require product name Muelle and the same product version for all three executables.</li>
+  </ul>
+
+  <h2>Team roles</h2>
+  <ul>
+    {
+      roles.map(({ title, people, note }) => (
+        <li>
+          <b>{title}:</b>{" "}
+          {people.map((person, index) => (
+            <>
+              {index > 0 && ", "}
+              <a href={person.href} target="_blank" rel="noopener noreferrer">
+                {person.name}
+              </a>
+            </>
+          ))}
+          {" "}— {note}
+        </li>
+      ))
+    }
+  </ul>
+  <p>
+    Signing requests require approval by an authorized approver. Before enabling signing, the project must confirm
+    that the repository's access controls and multi-factor authentication meet SignPath Foundation's current
+    requirements.
+  </p>
+
+  <h2>Privacy</h2>
+  <p>
+    Muelle has no analytics or telemetry service. Optional network features include update checks, AI provider
+    usage and weather; selecting a wallpaper or enabling gallery rotation also downloads the needed images. Services, transmitted data and
+    controls are described in the <a href="/privacy">privacy policy</a>. The installer shows a privacy notice and
+    offers to disable automatic update checks and AI usage on a fresh installation. Existing preferences are preserved.
+  </p>
+
+  <h2>Report a problem</h2>
+  <p>
+    If a Muelle release or its signature does something this page or the privacy policy does not describe, please{" "}
+    <a href={site.issues} target="_blank" rel="noopener noreferrer">open an issue</a>.
+  </p>
+</PolicyPage>

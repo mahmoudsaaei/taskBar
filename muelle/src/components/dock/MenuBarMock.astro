@@ -1,0 +1,28 @@
+---
+import Icon from "@/components/ui/Icon.astro";
+import MenuBarStatus from "@/components/dock/MenuBarStatus.astro";
+import UsageIsland from "@/components/dock/UsageIsland.astro";
+---
+
+<div class="menu-bar" aria-hidden="true">
+  <span class="flex items-center gap-2">
+    <Icon name="anchor" size={13} />
+    <b>Notes</b>
+  </span>
+  <UsageIsland class="max-sm:hidden" />
+  <span class="flex items-center gap-2 sm:gap-3">
+    <MenuBarStatus accessories />
+    <span class="hidden lg:inline" data-date>
+      Fri, Nov 14
+    </span>
+    <span class="tabular-nums" data-clock>
+      9:41
+    </span>
+  </span>
+</div>
+
+<script>
+  import { initClock } from "@/scripts/clock";
+
+  initClock();
+</script>
