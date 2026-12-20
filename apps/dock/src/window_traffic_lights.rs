@@ -114,7 +114,7 @@ const MAX_UNSAMPLED_SYNCS: u8 = 2;
 /// this much (sum of channel deltas) before it replaces it. Absorbs Mica /
 /// acrylic gradients and anti-aliasing noise that otherwise cause color flicker.
 const BG_HYSTERESIS: i32 = 12;
-/// Upper bound for the Z-order walk in `insert_after_for_target`.
+/// Upper bound for the Z-order walk in `plan_zorder`.
 const MAX_ZORDER_WALK: usize = 4096;
 /// How often the watchdog re-checks every overlay (and looks for new windows).
 const WATCHDOG_MS: u32 = 500;
@@ -434,17 +434,22 @@ unsafe extern "system" fn click_proc(_: HWND, _: u32, _: usize, _: u32) {
 }
 
 /// Puts every visible overlay back directly above its window.
+/// Background windows run first so their overlays demote before the active
+/// foreground window's overlay claims the top slot.
 fn restack_all() {
     let Some(_guard) = enter_sync(false) else {
         return;
     };
-    let list: Vec<(isize, HWND)> = MANAGER.with_borrow(|mgr| {
-        mgr.overlays
+    let (foreground, mut list): (isize, Vec<(isize, HWND)>) = MANAGER.with_borrow(|mgr| {
+        let items = mgr
+            .overlays
             .iter()
             .filter(|(_, state)| state.visible)
             .map(|(&target, state)| (target, state.overlay))
-            .collect()
+            .collect();
+        (mgr.foreground, items)
     });
+    list.sort_by_key(|&(target, _)| usize::from(target == foreground));
     for (target, overlay) in list {
         restack_overlay(HWND(target as *mut _), overlay);
     }
@@ -473,29 +478,87 @@ pub fn on_zorder_change() {
     }
 }
 
-fn restack_overlay(target: HWND, overlay: HWND) {
-    if let Some(above) = insert_after_for_target(target, overlay) {
-        // SAFETY: `overlay` is owned by this UI thread.
-        if let Err(error) = unsafe {
-            SetWindowPos(
-                overlay,
-                Some(above),
-                0,
-                0,
-                0,
-                0,
-                SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
-            )
-        } {
-            debug_log(&format!(
-                "restack SetWindowPos failed for {:#x} above {above:?}: {error}",
-                target.0 as isize
-            ));
-        }
+fn restack_overlay(target: HWND, overlay: HWND) -> Option<ZOrderPlan> {
+    let plan = plan_zorder(target, overlay);
+    if let Some(plan) = plan {
+        apply_zorder_plan(target, overlay, plan);
     }
     // SAFETY: Read-only visibility query on our own overlay HWND.
     if !unsafe { IsWindowVisible(overlay).as_bool() } {
         request_fast_watchdog();
+    }
+    plan
+}
+
+fn apply_zorder_plan(target: HWND, overlay: HWND, plan: ZOrderPlan) {
+    let flags = SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE;
+    match plan {
+        ZOrderPlan::BelowSibling { prev, demote } => {
+            // SAFETY: `overlay` is owned by this UI thread.
+            unsafe {
+                if demote {
+                    let _ = SetWindowPos(overlay, Some(HWND_NOTOPMOST), 0, 0, 0, 0, flags);
+                }
+                if let Err(error) = SetWindowPos(overlay, Some(prev), 0, 0, 0, 0, flags) {
+                    debug_log(&format!(
+                        "restack BelowSibling failed for {:#x} below {prev:?} (demote={demote}): {error}",
+                        target.0 as isize
+                    ));
+                }
+            }
+        }
+        ZOrderPlan::TopOfNormalBand { below_topmost } => {
+            // First try keeping the overlay non-topmost at HWND_TOP.
+            // SAFETY: `overlay` is owned by this UI thread.
+            let top_result = unsafe { SetWindowPos(overlay, Some(HWND_TOP), 0, 0, 0, 0, flags) };
+            if let Err(error) = top_result {
+                debug_log(&format!(
+                    "restack HWND_TOP failed for {:#x}: {error}",
+                    target.0 as isize
+                ));
+            }
+            // Windows 11 ignores `SetWindowPos(overlay, HWND_TOP, ..., SWP_NOACTIVATE)`
+            // when placing an unowned overlay above the active foreground window
+            // (so the foreground window lost its traffic lights while covered windows
+            // below it kept theirs). If the overlay is still not directly above
+            // `target`, pin it at the bottom of the topmost band: strictly above
+            // `target` and strictly below the dock, menu bar, menus and Alt+Tab.
+            if plan_zorder(target, overlay).is_some() {
+                // SAFETY: `overlay` is owned by this UI thread.
+                unsafe {
+                    if let Err(error) = SetWindowPos(overlay, Some(HWND_TOPMOST), 0, 0, 0, 0, flags)
+                    {
+                        debug_log(&format!(
+                            "promote HWND_TOPMOST failed for {:#x}: {error}",
+                            target.0 as isize
+                        ));
+                    }
+                    if let Some(above) = below_topmost
+                        && let Err(error) = SetWindowPos(overlay, Some(above), 0, 0, 0, 0, flags)
+                    {
+                        debug_log(&format!(
+                            "pin below topmost {above:?} failed for {:#x}: {error}",
+                            target.0 as isize
+                        ));
+                    }
+                }
+                debug_log(&format!(
+                    "promoted {:#x} overlay to bottom of topmost band (below={below_topmost:?}, ok={})",
+                    target.0 as isize,
+                    plan_zorder(target, overlay).is_none()
+                ));
+            }
+        }
+        ZOrderPlan::Topmost { prev } => {
+            let after = prev.unwrap_or(HWND_TOPMOST);
+            // SAFETY: `overlay` is owned by this UI thread.
+            if let Err(error) = unsafe { SetWindowPos(overlay, Some(after), 0, 0, 0, 0, flags) } {
+                debug_log(&format!(
+                    "restack Topmost failed for {:#x} below {after:?}: {error}",
+                    target.0 as isize
+                ));
+            }
+        }
     }
 }
 
@@ -1352,56 +1415,31 @@ fn sync_target(
     }
 
     follow_virtual_desktop_if_due(target, state.overlay, newly_created || force_desktop_check);
-    let above = insert_after_for_target(HWND(target as *mut _), state.overlay);
-    let need_z = above.is_some();
-    if was_visible && !size_changed && !pos_changed && !need_z {
+    let target_hwnd = HWND(target as *mut _);
+    if was_visible && !size_changed && !pos_changed {
+        let _ = restack_overlay(target_hwnd, state.overlay);
         return;
     }
-    let flags = if !was_visible {
-        let mut f = SWP_NOACTIVATE | SWP_SHOWWINDOW;
-        if !pos_changed {
-            f |= SWP_NOMOVE;
-        }
-        if !size_changed {
-            f |= SWP_NOSIZE;
-        }
-        if !need_z {
-            f |= SWP_NOZORDER;
-        }
-        f
-    } else if size_changed {
-        if need_z {
-            SWP_NOACTIVATE
-        } else {
-            SWP_NOACTIVATE | SWP_NOZORDER
-        }
-    } else if pos_changed {
-        if need_z {
-            SWP_NOACTIVATE | SWP_NOSIZE
-        } else {
-            SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOZORDER
-        }
-    } else {
-        SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE
-    };
+    let mut flags = SWP_NOACTIVATE | SWP_NOZORDER;
+    if !was_visible {
+        flags |= SWP_SHOWWINDOW;
+    }
+    if !pos_changed {
+        flags |= SWP_NOMOVE;
+    }
+    if !size_changed {
+        flags |= SWP_NOSIZE;
+    }
 
     // SAFETY: `state.overlay` is owned by this UI thread.
     let placed = unsafe {
         SetWindowPos(
             state.overlay,
-            above,
+            None,
             state.rect.left,
             state.rect.top,
-            if size_changed {
-                new_size.0
-            } else {
-                0
-            },
-            if size_changed {
-                new_size.1
-            } else {
-                0
-            },
+            if size_changed { new_size.0 } else { 0 },
+            if size_changed { new_size.1 } else { 0 },
             flags,
         )
     };
@@ -1409,22 +1447,14 @@ fn sync_target(
         Ok(()) => true,
         Err(error) => {
             debug_log(&format!("SetWindowPos failed for {target:#x}: {error}"));
-            // Showing it at the wrong depth beats not showing it at all.
-            // SAFETY: `state.overlay` is owned by this UI thread.
-            !was_visible
-                && unsafe {
-                    SetWindowPos(
-                        state.overlay,
-                        None,
-                        0,
-                        0,
-                        0,
-                        0,
-                        SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER,
-                    )
-                    .is_ok()
-                }
+            false
         }
+    };
+
+    let plan = if positioned {
+        restack_overlay(target_hwnd, state.overlay)
+    } else {
+        None
     };
 
     // Only mark the overlay visible once Windows actually showed it; otherwise
@@ -1438,12 +1468,12 @@ fn sync_target(
             }
         });
         debug_log(&format!(
-            "overlay shown for {target:#x} (colour live={}, was_state={}, was_hwnd={}, after_hwnd={}, above={above:?}, target_topmost={})",
+            "overlay shown for {target:#x} (colour live={}, was_state={}, was_hwnd={}, after_hwnd={}, plan={plan:?}, target_topmost={})",
             state.bg_sampled,
             state.visible,
             was_hwnd_visible,
             after_hwnd_visible,
-            is_topmost(HWND(target as *mut _))
+            is_topmost(target_hwnd)
         ));
     }
 }
@@ -1996,21 +2026,36 @@ fn fallback_buttons_rect(
     }
 }
 
-/// Returns `Some(insert_after)` when `overlay` needs to be repositioned in
-/// Z-order right above `target`, or `None` when it is already sitting directly
-/// above `target` (avoiding redundant `SetWindowPos` calls and flicker).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ZOrderPlan {
+    /// Target is covered by another visible non-topmost window (`prev`).
+    /// Demote the overlay out of the topmost band first when `demote` is true.
+    BelowSibling { prev: HWND, demote: bool },
+    /// Target is the top non-topmost window (no other visible non-topmost window
+    /// sits above it). Pin above `target` (trying `HWND_TOP` first, then the
+    /// bottom of the topmost band immediately below `below_topmost`).
+    TopOfNormalBand { below_topmost: Option<HWND> },
+    /// Target itself is `WS_EX_TOPMOST`; stay directly above it in that band.
+    Topmost { prev: Option<HWND> },
+}
+
+fn is_our_overlay(hwnd: HWND) -> bool {
+    MANAGER.with_borrow(|mgr| mgr.by_overlay.contains_key(&(hwnd.0 as isize)))
+}
+
+/// Decides how to position `overlay` in Z-order directly above `target`, or
+/// returns `None` when `overlay` is already the first visible non-cloaked
+/// window above `target` (avoiding redundant `SetWindowPos` calls and flicker).
 ///
-/// Properly respects the topmost/non-topmost band boundary so a non-topmost
-/// overlay is never passed a `WS_EX_TOPMOST` window (such as the dock or menu
-/// bar) as `hWndInsertAfter`.
-fn insert_after_for_target(target: HWND, overlay: HWND) -> Option<HWND> {
+/// Properly respects the topmost/non-topmost band boundary so a background
+/// window's overlay stays strictly beneath covering windows, while the top
+/// non-topmost window's overlay stays strictly beneath the dock, menu bar,
+/// menus, and other topmost system windows.
+fn plan_zorder(target: HWND, overlay: HWND) -> Option<ZOrderPlan> {
+    let target_topmost = is_topmost(target);
+    let overlay_topmost = is_topmost(overlay);
     // SAFETY: Read-only Z-order traversal and style queries.
     unsafe {
-        let target_topmost = is_topmost(target);
-        let overlay_topmost = is_topmost(overlay);
-        if overlay_topmost && !target_topmost {
-            return Some(HWND_NOTOPMOST);
-        }
         let mut cursor = GetWindow(target, GW_HWNDPREV);
         let mut steps = 0usize;
         loop {
@@ -2021,35 +2066,72 @@ fn insert_after_for_target(target: HWND, overlay: HWND) -> Option<HWND> {
                 break;
             }
             // Many hidden top-level windows can sit above a background window.
-            // Giving up early and falling back to HWND_TOP used to float the
-            // overlay above windows that were covering its target. If the walk
-            // is somehow too long, leave the overlay where it is instead.
+            // Giving up early would float the overlay above windows covering
+            // its target; leave it where it is instead.
             steps += 1;
             if steps > MAX_ZORDER_WALK {
                 return None;
             }
             if prev == overlay {
+                // Already the very first visible non-cloaked window above `target`
+                // (whether in the non-topmost band or at the bottom of topmost).
                 return None;
             }
             // Ignore hidden or DWM-cloaked helper windows so we never pin under one.
             if IsWindowVisible(prev).as_bool() && !is_cloaked(prev) {
                 let prev_topmost = is_topmost(prev);
-                if prev_topmost != target_topmost {
-                    return Some(if target_topmost {
-                        HWND_TOPMOST
-                    } else {
-                        HWND_TOP
-                    });
+                if target_topmost {
+                    return Some(ZOrderPlan::Topmost { prev: Some(prev) });
                 }
-                return Some(prev);
+                if prev_topmost {
+                    // Skip any other traffic-light overlay that may not have
+                    // demoted yet so we pin below real topmost windows (menu
+                    // bar, dock, menus, Alt+Tab).
+                    let below_topmost = if is_our_overlay(prev) {
+                        find_non_overlay_topmost_above(prev)
+                    } else {
+                        Some(prev)
+                    };
+                    return Some(ZOrderPlan::TopOfNormalBand { below_topmost });
+                }
+                return Some(ZOrderPlan::BelowSibling {
+                    prev,
+                    demote: overlay_topmost,
+                });
             }
             cursor = GetWindow(prev, GW_HWNDPREV);
         }
         Some(if target_topmost {
-            HWND_TOPMOST
+            ZOrderPlan::Topmost { prev: None }
         } else {
-            HWND_TOP
+            ZOrderPlan::TopOfNormalBand {
+                below_topmost: None,
+            }
         })
+    }
+}
+
+fn find_non_overlay_topmost_above(start: HWND) -> Option<HWND> {
+    // SAFETY: Read-only Z-order traversal.
+    unsafe {
+        let mut cursor = GetWindow(start, GW_HWNDPREV);
+        for _ in 0..MAX_ZORDER_WALK {
+            let Ok(prev) = cursor else {
+                break;
+            };
+            if prev.0.is_null() {
+                break;
+            }
+            if IsWindowVisible(prev).as_bool()
+                && !is_cloaked(prev)
+                && is_topmost(prev)
+                && !is_our_overlay(prev)
+            {
+                return Some(prev);
+            }
+            cursor = GetWindow(prev, GW_HWNDPREV);
+        }
+        None
     }
 }
 
@@ -2229,15 +2311,14 @@ fn create_overlay_window() -> Option<HWND> {
 fn hide_hwnd(hwnd: HWND) {
     // SAFETY: `hwnd` is an overlay owned by this UI thread.
     unsafe {
-        let _ = SetWindowPos(
-            hwnd,
-            None,
-            0,
-            0,
-            0,
-            0,
-            SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_HIDEWINDOW,
-        );
+        let mut flags = SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_HIDEWINDOW;
+        let insert_after = if is_topmost(hwnd) {
+            Some(HWND_NOTOPMOST)
+        } else {
+            flags |= SWP_NOZORDER;
+            None
+        };
+        let _ = SetWindowPos(hwnd, insert_after, 0, 0, 0, 0, flags);
     }
 }
 
@@ -2870,5 +2951,19 @@ mod tests {
         assert!(should_hide_for_eligibility(true, true, MAX_TRANSIENT_INELIGIBLE_SYNCS));
         assert!(should_hide_for_eligibility(true, false, 1));
         assert!(should_hide_for_eligibility(false, true, 1));
+    }
+
+    #[test]
+    fn is_our_overlay_tracks_by_overlay_map() {
+        let fake = HWND(0x1234_5678 as *mut _);
+        assert!(!is_our_overlay(fake));
+        MANAGER.with_borrow_mut(|mgr| {
+            mgr.by_overlay.insert(fake.0 as isize, 1);
+        });
+        assert!(is_our_overlay(fake));
+        MANAGER.with_borrow_mut(|mgr| {
+            mgr.by_overlay.remove(&(fake.0 as isize));
+        });
+        assert!(!is_our_overlay(fake));
     }
 }
