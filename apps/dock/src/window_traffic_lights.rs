@@ -102,7 +102,7 @@ const MIN_TARGET_HEIGHT: f32 = 100.0;
 const MAX_MISSED_SYNCS: u8 = 3;
 /// Number of `sync` passes to wait for a live caption-color sample before an
 /// overlay is first shown with a theme-fallback color.
-const MAX_UNSAMPLED_SYNCS: u8 = 10;
+const MAX_UNSAMPLED_SYNCS: u8 = 2;
 /// A new live-sampled background must differ from the current one by at least
 /// this much (sum of channel deltas) before it replaces it. Absorbs Mica /
 /// acrylic gradients and anti-aliasing noise that otherwise cause color flicker.
@@ -237,6 +237,10 @@ struct Manager {
     foreground: isize,
     /// Thread timer of the watchdog; zero when it is not running.
     timer: usize,
+    /// The last live caption colour seen per window class and active state:
+    /// a window that cannot be sampled yet (covered by another one) borrows
+    /// it instead of staying without lights.
+    class_colors: HashMap<(String, bool), [u8; 3]>,
     /// Current period of that timer, in milliseconds.
     watchdog_ms: u32,
     /// Thread timer that polls the mouse buttons; zero when not running.
@@ -585,7 +589,9 @@ fn quick_check(target: isize, minimized: bool, active: bool, style: Style) -> bo
     let Some(state) = MANAGER.with_borrow(|mgr| mgr.overlays.get(&target).copied()) else {
         return false;
     };
-    if !state.visible || state.active != active {
+    if !state.visible || state.active != active || !state.bg_sampled {
+        // Not showing, changed state, or still on a borrowed colour: the full
+        // path (which also retries the colour sample) is needed.
         return false;
     }
     let Some(frame) = tracker::visible_rect(target) else {
@@ -943,7 +949,10 @@ fn sync_target(target: isize, minimized: bool, active: bool, style: Style, fast_
                 Some(state.overlay)
             });
             if let Some(overlay) = overlay {
-                debug_log(&format!("overlay hidden for {target:#x} (minimized={minimized})"));
+                debug_log(&format!(
+                    "overlay hidden for {target:#x} (minimized={minimized}, eligible={})",
+                    is_eligible_target(target, fast_path)
+                ));
                 hide_hwnd(overlay);
             }
             return;
@@ -959,7 +968,10 @@ fn sync_target(target: isize, minimized: bool, active: bool, style: Style, fast_
                 return;
             };
             debug_log(&format!("overlay created for {target:#x}"));
-            let (initial_bg, sampled_live) = sample_caption_bg(target, geom.rect, true);
+            let (mut initial_bg, sampled_live) = sample_caption_bg(target, geom.rect, true);
+            if !sampled_live && let Some(known) = class_color(target, active) {
+                initial_bg = known;
+            }
             let created = OverlayState {
                 overlay,
                 target,
@@ -1030,6 +1042,7 @@ fn sync_target(target: isize, minimized: bool, active: bool, style: Style, fast_
     }
     if state.bg_sampled {
         state.bg_cache[bg_slot(active)] = Some(state.bg_color);
+        remember_class_color(target, active, state.bg_color);
     }
 
     let need_render = !state.visible || size_changed || active_changed || color_changed;
@@ -1160,7 +1173,23 @@ fn sync_target(target: isize, minimized: bool, active: bool, style: Style, fast_
                 slot.visible = true;
             }
         });
+        debug_log(&format!(
+            "overlay shown for {target:#x} (colour live={})",
+            state.bg_sampled
+        ));
     }
+}
+
+fn class_color(target: isize, active: bool) -> Option<[u8; 3]> {
+    let class = window_class(HWND(target as *mut _));
+    MANAGER.with_borrow(|mgr| mgr.class_colors.get(&(class, active)).copied())
+}
+
+fn remember_class_color(target: isize, active: bool, color: [u8; 3]) {
+    let class = window_class(HWND(target as *mut _));
+    MANAGER.with_borrow_mut(|mgr| {
+        mgr.class_colors.insert((class, active), color);
+    });
 }
 
 fn update_target_state(target: isize, active: bool, style: Style) {
