@@ -105,6 +105,11 @@ pub(super) unsafe extern "system" fn on_win_event(
             with_app("barra de tareas oculta", App::leave_hidden_taskbar);
         } else if !tracker::is_switch_transient(hwnd) {
             LAST_FRONT.store(hwnd.0 as isize, Ordering::Relaxed);
+            // Re-stack the traffic-light overlays right away, independently of
+            // `with_app`: if the app is busy or the call is deferred, the newly
+            // raised window would otherwise cover its own overlay until the
+            // next sync, which looked like the lights vanishing.
+            crate::window_traffic_lights::on_foreground_changed(hwnd.0 as isize);
             with_app("ventana activa", App::on_foreground_changed);
         }
     } else if event == EVENT_OBJECT_LOCATIONCHANGE {
