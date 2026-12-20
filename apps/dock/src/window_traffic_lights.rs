@@ -201,18 +201,13 @@ pub fn set_style(enabled: bool, diameter: u8, spacing: u8) {
 
 /// Synchronizes overlays with the currently tracked user windows.
 pub fn sync(windows: &[TrackedWindow]) {
-    let (enabled, style, foreground) =
-        MANAGER.with_borrow(|mgr| (mgr.style.enabled, mgr.style, mgr.foreground));
+    let (enabled, style) = MANAGER.with_borrow(|mgr| (mgr.style.enabled, mgr.style));
     if !enabled {
         stop();
         return;
     }
 
-    let front = if foreground != 0 {
-        foreground
-    } else {
-        tracker::foreground_window()
-    };
+    let front = tracker::foreground_window();
     MANAGER.with_borrow_mut(|mgr| mgr.foreground = front);
 
     let tracked_set: HashSet<isize> = windows.iter().map(|w| w.hwnd).collect();
@@ -816,24 +811,37 @@ fn is_custom_chrome_class(class: &str) -> bool {
     )
 }
 
-/// Scans the unobstructed strip just to the left of the button overlay to
-/// find the exact pixel row where the caption bar meets the window content.
+/// Scans the unobstructed caption strip (or the button bar itself while the
+/// overlay is still hidden) to find the exact pixel row where the caption bar
+/// meets the window content.
 fn detect_caption_height(
     target: isize,
     left: i32,
+    right: i32,
     top: i32,
+    visible_left: i32,
     scale: f32,
     fallback_h: i32,
     prev_h: Option<i32>,
 ) -> i32 {
-    let strip_start = left - (32.0 * scale).round() as i32;
-    let strip_end = left - (4.0 * scale).round() as i32;
+    let allow_inside = prev_h.is_none();
+    let (strip_start, strip_end) = if allow_inside {
+        // Overlay is hidden: sample across the native button bar itself, where
+        // the dominant color cleanly ignores the thin − □ × glyphs.
+        (left + (4.0 * scale).round() as i32, right - (4.0 * scale).round() as i32)
+    } else {
+        // Overlay is visible: sample a wide strip to the left so tabs/icons
+        // next to the Minimize button cannot fool the dominant row color.
+        let start = (left - (96.0 * scale).round() as i32).max(visible_left + 8);
+        let end = left - (4.0 * scale).round() as i32;
+        (start, end)
+    };
     let strip_w = strip_end - strip_start;
-    if strip_w < 8 {
+    if strip_w < 16 {
         return prev_h.unwrap_or(fallback_h);
     }
     let probe_x = strip_start + strip_w / 2;
-    let y_ref = top + (4.0 * scale).round().max(2.0) as i32;
+    let y_ref = top + (3.0 * scale).round().max(2.0) as i32;
     if !is_point_on_target(target, probe_x, y_ref) {
         return prev_h.unwrap_or(fallback_h);
     }
@@ -854,7 +862,7 @@ fn detect_caption_height(
             break;
         }
         if let Some(row) = sample::row_color(strip_start, y, strip_w) {
-            if color_distance(row, base_color) > 18 {
+            if color_distance(row, base_color) > 16 {
                 consecutive_diff += 1;
                 if consecutive_diff >= 2 {
                     // Edge began at the previous step.
@@ -919,7 +927,16 @@ fn fallback_buttons_rect(
     let right = visible.right - right_pad;
     let left = (right - width).max(visible.left);
     let top = visible.top + top_pad;
-    let height = detect_caption_height(target, left, top, scale, fallback_h, prev_height);
+    let height = detect_caption_height(
+        target,
+        left,
+        right,
+        top,
+        visible.left,
+        scale,
+        fallback_h,
+        prev_height,
+    );
     RECT {
         left,
         top,
@@ -931,11 +948,16 @@ fn fallback_buttons_rect(
 /// Returns `Some(insert_after)` when `overlay` needs to be repositioned in
 /// Z-order right above `target`, or `None` when it is already sitting directly
 /// above `target` (avoiding redundant `SetWindowPos` calls and flicker).
+///
+/// Properly respects the topmost/non-topmost band boundary so a non-topmost
+/// overlay is never passed a `WS_EX_TOPMOST` window (such as the dock or menu
+/// bar) as `hWndInsertAfter`.
 fn insert_after_for_target(target: HWND, overlay: HWND) -> Option<HWND> {
-    // SAFETY: Read-only Z-order traversal.
+    // SAFETY: Read-only Z-order traversal and style queries.
     unsafe {
+        let target_topmost = (GetWindowLongW(target, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0) != 0;
         let mut cursor = GetWindow(target, GW_HWNDPREV);
-        for _ in 0..16 {
+        for _ in 0..24 {
             let Ok(prev) = cursor else {
                 break;
             };
@@ -947,12 +969,20 @@ fn insert_after_for_target(target: HWND, overlay: HWND) -> Option<HWND> {
             }
             // Ignore hidden helper/tooltip windows so we never pin under one.
             if IsWindowVisible(prev).as_bool() {
+                let prev_topmost =
+                    (GetWindowLongW(prev, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0) != 0;
+                if prev_topmost != target_topmost {
+                    return Some(if target_topmost {
+                        HWND_TOPMOST
+                    } else {
+                        HWND_TOP
+                    });
+                }
                 return Some(prev);
             }
             cursor = GetWindow(prev, GW_HWNDPREV);
         }
-        let ex_style = GetWindowLongW(target, GWL_EXSTYLE) as u32;
-        Some(if ex_style & WS_EX_TOPMOST.0 != 0 {
+        Some(if target_topmost {
             HWND_TOPMOST
         } else {
             HWND_TOP
@@ -983,30 +1013,9 @@ fn sample_caption_bg(target: isize, rect: RECT, allow_inside: bool) -> ([u8; 3],
     let y_top = rect.top + 4.min(height.saturating_sub(1));
     let y_mid = rect.top + (height / 2).max(2).min(height.saturating_sub(1));
 
-    // 1. Sample the live, unobstructed titlebar strip immediately to the LEFT
-    //    of the overlay. This works even while the overlay is visible and
-    //    always reflects custom browser/app themes (e.g. light Chrome on dark Windows).
-    let left_start = rect.left - 36;
-    let left_end = rect.left - 4;
-    if left_end > left_start + 8 {
-        let probe_x = left_start + (left_end - left_start) / 2;
-        if is_point_on_target(target, probe_x, y_top) {
-            let sample_w = left_end - left_start;
-            let top_color = sample::row_color(left_start, y_top, sample_w);
-            let mid_color = is_point_on_target(target, probe_x, y_mid)
-                .then(|| sample::row_color(left_start, y_mid, sample_w))
-                .flatten();
-            match (top_color, mid_color) {
-                (Some(t), Some(m)) if color_distance(t, m) <= 24 => return (m, true),
-                (Some(t), _) => return (t, true),
-                (None, Some(m)) => return (m, true),
-                (None, None) => {}
-            }
-        }
-    }
-
-    // 2. When the overlay is still hidden, we can sample across `rect` itself
-    //    as long as the target window is actually visible at that point.
+    // 1. When the overlay is still hidden, sample directly across the native
+    //    button bar itself — its dominant color is guaranteed to match the
+    //    exact background behind the buttons.
     if allow_inside {
         let width = (rect.right - rect.left - 8).max(16);
         let probe_x = rect.left + (rect.right - rect.left) / 2;
@@ -1019,6 +1028,28 @@ fn sample_caption_bg(target: isize, rect: RECT, allow_inside: bool) -> ([u8; 3],
             && let Some(color) = sample::row_color(rect.left + 4, y_top, width)
         {
             return (color, true);
+        }
+    }
+
+    // 2. Sample the live, unobstructed titlebar strip immediately to the LEFT
+    //    of the overlay (wide enough that small icons next to Minimize don't
+    //    override the dominant background color).
+    let left_start = rect.left - 96;
+    let left_end = rect.left - 4;
+    if left_end > left_start + 16 {
+        let sample_w = left_end - left_start;
+        let probe_x = left_start + sample_w / 2;
+        if is_point_on_target(target, probe_x, y_top) {
+            let top_color = sample::row_color(left_start, y_top, sample_w);
+            let mid_color = is_point_on_target(target, probe_x, y_mid)
+                .then(|| sample::row_color(left_start, y_mid, sample_w))
+                .flatten();
+            match (top_color, mid_color) {
+                (Some(t), Some(m)) if color_distance(t, m) <= 24 => return (m, true),
+                (Some(t), _) => return (t, true),
+                (None, Some(m)) => return (m, true),
+                (None, None) => {}
+            }
         }
     }
 
