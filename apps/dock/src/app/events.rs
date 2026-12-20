@@ -1279,6 +1279,7 @@ pub(super) unsafe extern "system" fn wndproc(
             // (an app that declares its identity late) needs a new look.
             // A new title in front may be another tab, with another colour.
             HSHELL_REDRAW if is_tracked(l.0) => {
+                crate::window_traffic_lights::on_window_redraw(l.0);
                 if l.0 == tracker::foreground_window() {
                     with_app("color de la barra superior", |app| {
                         app.schedule_bar_tint();

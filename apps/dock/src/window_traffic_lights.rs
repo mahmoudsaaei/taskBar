@@ -43,17 +43,18 @@ use windows::{
                 GetCapture, ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
             },
             WindowsAndMessaging::{
-                CreateWindowExW, DefWindowProcW, DestroyWindow, GW_HWNDPREV, GWL_EXSTYLE,
-                GWL_STYLE, GetClassNameW, GetClientRect, GetWindow, GetWindowLongW,
-                GetWindowThreadProcessId, HWND_TOP, HWND_TOPMOST, IDC_ARROW, IsIconic, IsWindow,
-                IsWindowVisible, IsZoomed, LoadCursorW, MA_NOACTIVATE, RegisterClassW,
-                SMTO_ABORTIFHUNG, SMTO_BLOCK, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE,
-                SWP_NOSIZE, SWP_SHOWWINDOW, SendMessageTimeoutW, SetWindowPos,
-                TITLEBARINFOEX, ULW_ALPHA, UpdateLayeredWindow, WINDOW_EX_STYLE,
-                WM_CAPTURECHANGED, WM_GETTITLEBARINFOEX, WM_LBUTTONDOWN, WM_LBUTTONUP,
-                WM_MOUSEACTIVATE, WM_MOUSEMOVE, WNDCLASSW, WS_CAPTION,
-                WS_CHILD, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-                WS_POPUP, WS_SYSMENU,
+                CreateWindowExW, DefWindowProcW, DestroyWindow, GA_ROOT, GW_HWNDPREV, GWL_EXSTYLE,
+                GWL_STYLE, GetAncestor, GetClassNameW, GetClientRect, GetCursorPos, GetWindow,
+                GetWindowLongW, GetWindowRect, GetWindowThreadProcessId, HWND_TOP, HWND_TOPMOST,
+                IDC_ARROW, IsIconic, IsWindow, IsWindowVisible, IsZoomed, LoadCursorW,
+                MA_NOACTIVATE, RegisterClassW, SMTO_ABORTIFHUNG, SMTO_BLOCK, SWP_HIDEWINDOW,
+                SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
+                SendMessageTimeoutW,
+                SetWindowPos, TITLEBARINFOEX, ULW_ALPHA, UpdateLayeredWindow, WINDOW_EX_STYLE,
+                WindowFromPoint, WM_CAPTURECHANGED, WM_GETTITLEBARINFOEX, WM_LBUTTONDOWN,
+                WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WNDCLASSW, WS_CAPTION, WS_CHILD,
+                WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MAXIMIZE,
+                WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
             },
         },
     },
@@ -70,12 +71,16 @@ const OVERLAY_EX_STYLE: WINDOW_EX_STYLE =
 const DEFAULT_BUTTONS_WIDTH: f32 = 138.0;
 /// Default native caption bar height for standard Win32 / UWP frames.
 const DEFAULT_CAPTION_HEIGHT: f32 = 32.0;
-/// Tall tab/caption strip height used by Win11 File Explorer and browsers.
-const TALL_CAPTION_HEIGHT: f32 = 40.0;
+/// Minimum and maximum measured caption bar height (logical px).
+const MIN_CAPTION_HEIGHT: f32 = 26.0;
+const MAX_CAPTION_HEIGHT: f32 = 52.0;
 /// Right margin inside the overlay so the red button sits cleanly inside the window edge.
 const RIGHT_INSET: f32 = 14.0;
 /// Windows 11 rounded top-right corner radius for non-maximized windows.
 const WIN11_CORNER_RADIUS: f32 = 8.0;
+/// Width of the soft fade on the left edge of the overlay (logical px).
+/// Stays completely left of Windows' native Minimize glyph (~18 px from left).
+const LEFT_FADE_WIDTH: f32 = 12.0;
 /// Minimum target window dimensions (logical px) to receive traffic lights.
 const MIN_TARGET_WIDTH: f32 = 240.0;
 const MIN_TARGET_HEIGHT: f32 = 100.0;
@@ -232,14 +237,14 @@ pub fn sync(windows: &[TrackedWindow]) {
     }
 
     for window in windows {
-        sync_target(window.hwnd, window.minimized, window.hwnd == front, style);
+        sync_target(window.hwnd, window.minimized, window.hwnd == front, style, false);
     }
 }
 
 /// Called when the foreground window changes so active/inactive tint and
 /// Z-ordering update immediately.
 pub fn on_foreground_changed(foreground: isize) {
-    let (enabled, style, targets) = MANAGER.with_borrow_mut(|mgr| {
+    let (enabled, style, mut targets) = MANAGER.with_borrow_mut(|mgr| {
         mgr.foreground = foreground;
         if !mgr.style.enabled {
             return (false, mgr.style, Vec::new());
@@ -250,6 +255,9 @@ pub fn on_foreground_changed(foreground: isize) {
     if !enabled {
         return;
     }
+    // Update background windows first and bring the active window's overlay
+    // into place last so Z-order settles cleanly with no flicker.
+    targets.sort_by_key(|&hwnd| usize::from(hwnd == foreground));
     for target in targets {
         update_target_state(target, target == foreground, style);
     }
@@ -267,7 +275,7 @@ pub fn on_location_change(hwnd: isize) {
     if !tracked {
         return;
     }
-    sync_target(hwnd, false, hwnd == foreground, style);
+    sync_target(hwnd, false, hwnd == foreground, style, true);
 }
 
 /// Immediately hides the overlay for a window that is about to minimize.
@@ -300,6 +308,32 @@ pub fn on_window_destroyed(hwnd: isize) {
     }
 }
 
+/// Re-samples the live titlebar color after a window's title or tab changes.
+pub fn on_window_redraw(hwnd: isize) {
+    let entry = MANAGER.with_borrow(|mgr| {
+        if !mgr.style.enabled {
+            return None;
+        }
+        let state = *mgr.overlays.get(&hwnd)?;
+        state.visible.then_some((state, mgr.style))
+    });
+    let Some((mut state, style)) = entry else {
+        return;
+    };
+    let (next_bg, sampled_live) = sample_caption_bg(hwnd, state.rect, false);
+    if next_bg != state.bg_color || state.bg_sampled != sampled_live {
+        state.bg_color = next_bg;
+        state.bg_sampled = sampled_live;
+        MANAGER.with_borrow_mut(|mgr| {
+            if let Some(slot) = mgr.overlays.get_mut(&hwnd) {
+                slot.bg_color = next_bg;
+                slot.bg_sampled = sampled_live;
+            }
+        });
+        render_overlay(&state, style);
+    }
+}
+
 /// Invalidates cached titlebar colors and refreshes all visible overlays
 /// after a theme, accent color, display, or DPI change.
 pub fn on_theme_changed() {
@@ -318,7 +352,7 @@ pub fn on_theme_changed() {
     }
     let foreground = MANAGER.with_borrow(|mgr| mgr.foreground);
     for target in targets {
-        sync_target(target, false, target == foreground, style);
+        sync_target(target, false, target == foreground, style, false);
     }
 }
 
@@ -333,11 +367,17 @@ pub fn stop() {
     }
 }
 
-fn sync_target(target: isize, minimized: bool, active: bool, style: Style) {
-    let geometry = if minimized || !is_eligible_target(target) {
+fn sync_target(target: isize, minimized: bool, active: bool, style: Style, fast_path: bool) {
+    let prev_height = MANAGER.with_borrow(|mgr| {
+        mgr.overlays
+            .get(&target)
+            .filter(|s| s.visible)
+            .map(|s| s.rect.bottom - s.rect.top)
+    });
+    let geometry = if minimized || !is_eligible_target(target, fast_path) {
         None
     } else {
-        compute_geometry(target)
+        compute_geometry(target, prev_height)
     };
 
     let Some(geom) = geometry else {
@@ -365,7 +405,7 @@ fn sync_target(target: isize, minimized: bool, active: bool, style: Style) {
             let Some(overlay) = create_overlay_window() else {
                 return;
             };
-            let initial_bg = sample_or_fallback_bg(target, geom.rect);
+            let (initial_bg, sampled_live) = sample_caption_bg(target, geom.rect, true);
             let created = OverlayState {
                 overlay,
                 target,
@@ -375,7 +415,7 @@ fn sync_target(target: isize, minimized: bool, active: bool, style: Style) {
                 visible: false,
                 active,
                 bg_color: initial_bg,
-                bg_sampled: true,
+                bg_sampled: sampled_live,
                 hovered: false,
                 pressed: None,
                 tracking_leave: false,
@@ -398,23 +438,19 @@ fn sync_target(target: isize, minimized: bool, active: bool, style: Style) {
         || state.maximized != geom.maximized;
     let pos_changed = state.rect.left != geom.rect.left || state.rect.top != geom.rect.top;
     let active_changed = state.active != active;
-    let need_sample = !state.bg_sampled;
+    let need_sample = !state.bg_sampled || active_changed || size_changed;
+    let mut color_changed = false;
 
     if need_sample {
-        // When hidden, we can sample directly across the native button area.
-        if !state.visible {
-            state.bg_color = sample_or_fallback_bg(target, geom.rect);
-            state.bg_sampled = true;
-        } else if let Some(dwm_bg) = dwm_caption_color(target) {
-            state.bg_color = dwm_bg;
-            state.bg_sampled = true;
-        } else {
-            state.bg_color = fallback_caption_bg(target);
-            state.bg_sampled = true;
+        let (next_bg, sampled_live) = sample_caption_bg(target, geom.rect, !state.visible);
+        if next_bg != state.bg_color || state.bg_sampled != sampled_live {
+            color_changed = next_bg != state.bg_color;
+            state.bg_color = next_bg;
+            state.bg_sampled = sampled_live;
         }
     }
 
-    let need_render = !state.visible || size_changed || active_changed || need_sample;
+    let need_render = !state.visible || size_changed || active_changed || color_changed;
 
     state.rect = geom.rect;
     state.scale = geom.scale;
@@ -438,12 +474,28 @@ fn sync_target(target: isize, minimized: bool, active: bool, style: Style) {
 
     let above = insert_after_for_target(HWND(target as *mut _), state.overlay);
     let was_visible = state.visible;
+    let need_z = above.is_some();
+    if was_visible && !size_changed && !pos_changed && !need_z {
+        return;
+    }
     let flags = if !was_visible {
-        SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOMOVE | SWP_NOSIZE
+        if need_z {
+            SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOMOVE | SWP_NOSIZE
+        } else {
+            SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER
+        }
     } else if size_changed {
-        SWP_NOACTIVATE
+        if need_z {
+            SWP_NOACTIVATE
+        } else {
+            SWP_NOACTIVATE | SWP_NOZORDER
+        }
     } else if pos_changed {
-        SWP_NOACTIVATE | SWP_NOSIZE
+        if need_z {
+            SWP_NOACTIVATE | SWP_NOSIZE
+        } else {
+            SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOZORDER
+        }
     } else {
         SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE
     };
@@ -452,7 +504,7 @@ fn sync_target(target: isize, minimized: bool, active: bool, style: Style) {
     unsafe {
         let _ = SetWindowPos(
             state.overlay,
-            Some(above),
+            above,
             state.rect.left,
             state.rect.top,
             if size_changed {
@@ -483,35 +535,44 @@ fn update_target_state(target: isize, active: bool, style: Style) {
         return;
     };
     if !state.visible {
-        sync_target(target, false, active, style);
+        sync_target(target, false, active, style, false);
         return;
     }
     let active_changed = state.active != active;
-    if active_changed {
+    let (next_bg, sampled_live) = if active_changed || !state.bg_sampled {
+        sample_caption_bg(target, state.rect, false)
+    } else {
+        (state.bg_color, state.bg_sampled)
+    };
+    let color_changed = next_bg != state.bg_color;
+    if active_changed || color_changed || state.bg_sampled != sampled_live {
         state.active = active;
-        if let Some(dwm_bg) = dwm_caption_color(target) {
-            state.bg_color = dwm_bg;
-        }
+        state.bg_color = next_bg;
+        state.bg_sampled = sampled_live;
         MANAGER.with_borrow_mut(|mgr| {
             if let Some(slot) = mgr.overlays.get_mut(&target) {
                 slot.active = active;
-                slot.bg_color = state.bg_color;
+                slot.bg_color = next_bg;
+                slot.bg_sampled = sampled_live;
             }
         });
-        render_overlay(&state, style);
+        if active_changed || color_changed {
+            render_overlay(&state, style);
+        }
     }
-    let above = insert_after_for_target(HWND(target as *mut _), state.overlay);
-    // SAFETY: `state.overlay` is owned by this UI thread.
-    unsafe {
-        let _ = SetWindowPos(
-            state.overlay,
-            Some(above),
-            0,
-            0,
-            0,
-            0,
-            SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
-        );
+    if let Some(above) = insert_after_for_target(HWND(target as *mut _), state.overlay) {
+        // SAFETY: `state.overlay` is owned by this UI thread.
+        unsafe {
+            let _ = SetWindowPos(
+                state.overlay,
+                Some(above),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+            );
+        }
     }
 }
 
@@ -529,7 +590,7 @@ fn is_live_window(hwnd: isize) -> bool {
     unsafe { IsWindow(Some(HWND(hwnd as *mut _))).as_bool() }
 }
 
-fn is_eligible_target(target: isize) -> bool {
+fn is_eligible_target(target: isize, fast_path: bool) -> bool {
     let hwnd = HWND(target as *mut _);
     // SAFETY: Read-only Win32 attribute queries on `hwnd`.
     unsafe {
@@ -551,14 +612,16 @@ fn is_eligible_target(target: isize) -> bool {
         {
             return false;
         }
-        let mut pid = 0u32;
-        GetWindowThreadProcessId(hwnd, Some(&mut pid));
-        if pid == 0 || pid == GetCurrentProcessId() {
-            return false;
-        }
-        // Skip Muelle Settings, which already draws its own macOS traffic lights.
-        if tracker::process_image(pid).is_some_and(|image| is_muelle_settings(&image)) {
-            return false;
+        if !fast_path {
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            if pid == 0 || pid == GetCurrentProcessId() {
+                return false;
+            }
+            // Skip Muelle Settings, which already draws its own macOS traffic lights.
+            if tracker::process_image(pid).is_some_and(|image| is_muelle_settings(&image)) {
+                return false;
+            }
         }
         let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
         let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
@@ -568,7 +631,14 @@ fn is_eligible_target(target: isize) -> bool {
         if ex_style & (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0) != 0 {
             return false;
         }
-        if style & (WS_CAPTION.0 | WS_SYSMENU.0) == 0 {
+        // Accept both classic captioned windows and modern frameless/custom-chrome
+        // apps (Discord, Spotify, Telegram, Electron, WinUI 3, Qt, etc.).
+        let window_controls_mask = WS_CAPTION.0
+            | WS_SYSMENU.0
+            | WS_MINIMIZEBOX.0
+            | WS_MAXIMIZEBOX.0
+            | WS_THICKFRAME.0;
+        if style & window_controls_mask == 0 {
             return false;
         }
         if is_fullscreen_window(hwnd) {
@@ -586,9 +656,9 @@ fn is_muelle_settings(image_path: &str) -> bool {
 
 fn is_fullscreen_window(hwnd: HWND) -> bool {
     let Some(visible) = tracker::visible_rect(hwnd.0 as isize) else {
-        return true;
+        return false;
     };
-    // SAFETY: Read-only monitor info query.
+    // SAFETY: Read-only monitor and window geometry queries.
     unsafe {
         let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
         let mut info = MONITORINFO {
@@ -599,10 +669,26 @@ fn is_fullscreen_window(hwnd: HWND) -> bool {
             return false;
         }
         let screen = info.rcMonitor;
-        visible.left <= screen.left
+        let covers_screen = visible.left <= screen.left
             && visible.top <= screen.top
             && visible.right >= screen.right
-            && visible.bottom >= screen.bottom
+            && visible.bottom >= screen.bottom;
+        if !covers_screen {
+            return false;
+        }
+        // Normally maximized windows still show their title bar, even when the
+        // dock and menu bar auto-hide. Distinguish them from F11/game fullscreen
+        // using the same check as `muelle_shell::tracker::fills_screen`: a
+        // maximized window's outer rect overflows `rcMonitor` by its invisible
+        // resize frame, whereas true fullscreen matches `rcMonitor` exactly.
+        let mut outer = RECT::default();
+        if GetWindowLongW(hwnd, GWL_STYLE) as u32 & WS_MAXIMIZE.0 != 0
+            && GetWindowRect(hwnd, &mut outer).is_ok()
+            && outer != screen
+        {
+            return false;
+        }
+        true
     }
 }
 
@@ -619,7 +705,7 @@ fn window_class(hwnd: HWND) -> String {
     String::from_utf16_lossy(&buf[..len])
 }
 
-fn compute_geometry(target: isize) -> Option<OverlayGeometry> {
+fn compute_geometry(target: isize, prev_height: Option<i32>) -> Option<OverlayGeometry> {
     let hwnd = HWND(target as *mut _);
     let visible = tracker::visible_rect(target)?;
     let scale = window_scale(hwnd).max(0.5);
@@ -633,7 +719,7 @@ fn compute_geometry(target: isize) -> Option<OverlayGeometry> {
     let maximized = unsafe { IsZoomed(hwnd).as_bool() };
     let class = window_class(hwnd);
     let rect = titlebar_buttons_rect(hwnd, &class, visible, scale)
-        .unwrap_or_else(|| fallback_buttons_rect(hwnd, &class, visible, scale, maximized));
+        .unwrap_or_else(|| fallback_buttons_rect(hwnd, target, &class, visible, scale, maximized, prev_height));
 
     if rect.right <= rect.left || rect.bottom <= rect.top {
         return None;
@@ -705,13 +791,16 @@ fn titlebar_buttons_rect(hwnd: HWND, class: &str, visible: RECT, scale: f32) -> 
     {
         return None;
     }
-    // Clamp strictly inside the visible frame and ensure minimum width for 3 lights.
+    // Clamp strictly inside the visible frame and anchor top cleanly near the
+    // visible frame edge so no gap or strip peeks above the buttons.
     let pad = 1;
+    let top = (u.top - pad).min(visible.top + 2).max(visible.top);
+    let bottom = (u.bottom + pad).min(visible.bottom);
     let rect = RECT {
         left: (u.left - pad).max(visible.left),
-        top: (u.top - pad).max(visible.top),
+        top,
         right: (u.right + pad).min(visible.right),
-        bottom: (u.bottom + pad).min(visible.bottom),
+        bottom,
     };
     Some(rect)
 }
@@ -727,17 +816,80 @@ fn is_custom_chrome_class(class: &str) -> bool {
     )
 }
 
+/// Scans the unobstructed strip just to the left of the button overlay to
+/// find the exact pixel row where the caption bar meets the window content.
+fn detect_caption_height(
+    target: isize,
+    left: i32,
+    top: i32,
+    scale: f32,
+    fallback_h: i32,
+    prev_h: Option<i32>,
+) -> i32 {
+    let strip_start = left - (32.0 * scale).round() as i32;
+    let strip_end = left - (4.0 * scale).round() as i32;
+    let strip_w = strip_end - strip_start;
+    if strip_w < 8 {
+        return prev_h.unwrap_or(fallback_h);
+    }
+    let probe_x = strip_start + strip_w / 2;
+    let y_ref = top + (4.0 * scale).round().max(2.0) as i32;
+    if !is_point_on_target(target, probe_x, y_ref) {
+        return prev_h.unwrap_or(fallback_h);
+    }
+    let Some(base_color) = sample::row_color(strip_start, y_ref, strip_w) else {
+        return prev_h.unwrap_or(fallback_h);
+    };
+
+    let min_h = (MIN_CAPTION_HEIGHT * scale).round() as i32;
+    let max_h = (MAX_CAPTION_HEIGHT * scale).round() as i32;
+    let step = (2.0 * scale).round().max(1.0) as i32;
+    let mut consecutive_diff = 0u8;
+    let mut detected: Option<i32> = None;
+
+    let mut dy = min_h;
+    while dy <= max_h {
+        let y = top + dy;
+        if !is_point_on_target(target, probe_x, y) {
+            break;
+        }
+        if let Some(row) = sample::row_color(strip_start, y, strip_w) {
+            if color_distance(row, base_color) > 18 {
+                consecutive_diff += 1;
+                if consecutive_diff >= 2 {
+                    // Edge began at the previous step.
+                    detected = Some((dy - step).clamp(min_h, max_h));
+                    break;
+                }
+            } else {
+                consecutive_diff = 0;
+            }
+        }
+        dy += step;
+    }
+
+    let chosen = detected.unwrap_or(fallback_h);
+    if let Some(prev) = prev_h
+        && (chosen - prev).abs() <= 2
+    {
+        return prev;
+    }
+    chosen
+}
+
 fn fallback_buttons_rect(
     hwnd: HWND,
+    target: isize,
     class: &str,
     visible: RECT,
     scale: f32,
     maximized: bool,
+    prev_height: Option<i32>,
 ) -> RECT {
     let height_logical = match class {
-        "CabinetWClass" => TALL_CAPTION_HEIGHT,
-        "Chrome_WidgetWin_1" | "MozillaWindowClass" => 36.0,
-        "CASCADIA_HOSTING_WINDOW_CLASS" => 36.0,
+        "CabinetWClass" => if maximized { 42.0 } else { 48.0 },
+        "Chrome_WidgetWin_1" | "MozillaWindowClass" => if maximized { 34.0 } else { 40.0 },
+        "CASCADIA_HOSTING_WINDOW_CLASS" => if maximized { 36.0 } else { 40.0 },
         "ApplicationFrameWindow" => DEFAULT_CAPTION_HEIGHT,
         _ => {
             // Classic Win32 fallback: check client-area top offset when valid.
@@ -750,7 +902,7 @@ fn fallback_buttons_rect(
             };
             if client_ok {
                 let offset = (pt.y - visible.top) as f32 / scale;
-                if (24.0..=48.0).contains(&offset) {
+                if (24.0..=52.0).contains(&offset) {
                     offset
                 } else {
                     DEFAULT_CAPTION_HEIGHT
@@ -761,64 +913,129 @@ fn fallback_buttons_rect(
         }
     };
     let width = (DEFAULT_BUTTONS_WIDTH * scale).round() as i32;
-    let height = (height_logical * scale).round() as i32;
+    let fallback_h = (height_logical * scale).round() as i32;
     let top_pad = if maximized { 0 } else { 1 };
     let right_pad = if maximized { 0 } else { 1 };
     let right = visible.right - right_pad;
+    let left = (right - width).max(visible.left);
     let top = visible.top + top_pad;
+    let height = detect_caption_height(target, left, top, scale, fallback_h, prev_height);
     RECT {
-        left: (right - width).max(visible.left),
+        left,
         top,
         right,
         bottom: (top + height).min(visible.bottom),
     }
 }
 
-/// Returns the HWND that `SetWindowPos` should insert `overlay` *after* so it
-/// sits directly above `target` and strictly below anything covering `target`.
-fn insert_after_for_target(target: HWND, overlay: HWND) -> HWND {
+/// Returns `Some(insert_after)` when `overlay` needs to be repositioned in
+/// Z-order right above `target`, or `None` when it is already sitting directly
+/// above `target` (avoiding redundant `SetWindowPos` calls and flicker).
+fn insert_after_for_target(target: HWND, overlay: HWND) -> Option<HWND> {
     // SAFETY: Read-only Z-order traversal.
     unsafe {
         let mut cursor = GetWindow(target, GW_HWNDPREV);
-        for _ in 0..8 {
+        for _ in 0..16 {
             let Ok(prev) = cursor else {
                 break;
             };
             if prev.0.is_null() {
                 break;
             }
-            if prev != overlay {
-                return prev;
+            if prev == overlay {
+                return None;
+            }
+            // Ignore hidden helper/tooltip windows so we never pin under one.
+            if IsWindowVisible(prev).as_bool() {
+                return Some(prev);
             }
             cursor = GetWindow(prev, GW_HWNDPREV);
         }
         let ex_style = GetWindowLongW(target, GWL_EXSTYLE) as u32;
-        if ex_style & WS_EX_TOPMOST.0 != 0 {
+        Some(if ex_style & WS_EX_TOPMOST.0 != 0 {
             HWND_TOPMOST
         } else {
             HWND_TOP
-        }
+        })
     }
 }
 
-fn sample_or_fallback_bg(target: isize, rect: RECT) -> [u8; 3] {
+/// Returns `true` when the screen coordinate `(x, y)` actually hits `target`
+/// (or one of its child windows), preventing us from sampling another window or
+/// the desktop wallpaper behind it.
+fn is_point_on_target(target: isize, x: i32, y: i32) -> bool {
+    let target_hwnd = HWND(target as *mut _);
+    // SAFETY: Read-only window hit-test queries.
+    unsafe {
+        let hit = WindowFromPoint(POINT { x, y });
+        if hit.0.is_null() {
+            return false;
+        }
+        hit == target_hwnd || GetAncestor(hit, GA_ROOT) == target_hwnd
+    }
+}
+
+/// Samples the target window's actual caption background color.
+/// Returns `(rgb, sampled_live)` where `sampled_live` is `false` only when
+/// we had to fall back to OS/DWM hints (so callers know to retry later).
+fn sample_caption_bg(target: isize, rect: RECT, allow_inside: bool) -> ([u8; 3], bool) {
+    let height = (rect.bottom - rect.top).max(1);
+    let y_top = rect.top + 4.min(height.saturating_sub(1));
+    let y_mid = rect.top + (height / 2).max(2).min(height.saturating_sub(1));
+
+    // 1. Sample the live, unobstructed titlebar strip immediately to the LEFT
+    //    of the overlay. This works even while the overlay is visible and
+    //    always reflects custom browser/app themes (e.g. light Chrome on dark Windows).
+    let left_start = rect.left - 36;
+    let left_end = rect.left - 4;
+    if left_end > left_start + 8 {
+        let probe_x = left_start + (left_end - left_start) / 2;
+        if is_point_on_target(target, probe_x, y_top) {
+            let sample_w = left_end - left_start;
+            let top_color = sample::row_color(left_start, y_top, sample_w);
+            let mid_color = is_point_on_target(target, probe_x, y_mid)
+                .then(|| sample::row_color(left_start, y_mid, sample_w))
+                .flatten();
+            match (top_color, mid_color) {
+                (Some(t), Some(m)) if color_distance(t, m) <= 24 => return (m, true),
+                (Some(t), _) => return (t, true),
+                (None, Some(m)) => return (m, true),
+                (None, None) => {}
+            }
+        }
+    }
+
+    // 2. When the overlay is still hidden, we can sample across `rect` itself
+    //    as long as the target window is actually visible at that point.
+    if allow_inside {
+        let width = (rect.right - rect.left - 8).max(16);
+        let probe_x = rect.left + (rect.right - rect.left) / 2;
+        if is_point_on_target(target, probe_x, y_mid)
+            && let Some(color) = sample::row_color(rect.left + 4, y_mid, width)
+        {
+            return (color, true);
+        }
+        if is_point_on_target(target, probe_x, y_top)
+            && let Some(color) = sample::row_color(rect.left + 4, y_top, width)
+        {
+            return (color, true);
+        }
+    }
+
+    // 3. Explicit DWM caption color (only when the app set a real color).
     if let Some(dwm) = dwm_caption_color(target) {
-        return dwm;
+        return (dwm, false);
     }
-    let width = (rect.right - rect.left - 8).max(16);
-    let height = rect.bottom - rect.top;
-    // Sample near the vertical center (or slightly above where glyphs sit) across
-    // the full button group; `sample::row_color` picks the dominant background
-    // color so the white/gray native glyphs are ignored.
-    let y = rect.top + (height / 2).max(2);
-    if let Some(color) = sample::row_color(rect.left + 4, y, width) {
-        return color;
-    }
-    let y_top = rect.top + 3.min(height.saturating_sub(1));
-    if let Some(color) = sample::row_color(rect.left + 4, y_top, width) {
-        return color;
-    }
-    fallback_caption_bg(target)
+
+    // 4. Last-resort theme fallback; keep `sampled_live = false` so we retry
+    //    once the window paints and is unobstructed.
+    (fallback_caption_bg(target), false)
+}
+
+fn color_distance(a: [u8; 3], b: [u8; 3]) -> i32 {
+    (i32::from(a[0]) - i32::from(b[0])).abs()
+        + (i32::from(a[1]) - i32::from(b[1])).abs()
+        + (i32::from(a[2]) - i32::from(b[2])).abs()
 }
 
 fn dwm_caption_color(target: isize) -> Option<[u8; 3]> {
@@ -969,6 +1186,7 @@ fn render_overlay(state: &OverlayState, style: Style) {
         (WIN11_CORNER_RADIUS * state.scale).min(h_f / 2.0)
     };
     let show_glyphs = state.hovered || state.pressed.is_some();
+    let fade_w = (LEFT_FADE_WIDTH * state.scale).clamp(0.0, w_f * 0.12);
 
     let info = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
@@ -1005,6 +1223,7 @@ fn render_overlay(state: &OverlayState, style: Style) {
                 height as usize,
                 state.bg_color,
                 corner_r,
+                fade_w,
                 centers,
                 radius,
                 state.active,
@@ -1052,6 +1271,7 @@ fn paint_pixels(
     height: usize,
     bg: [u8; 3],
     corner_r: f32,
+    fade_w: f32,
     centers: [(f32, f32); 3],
     radius: f32,
     active: bool,
@@ -1074,6 +1294,17 @@ fn paint_pixels(
                 let dy = corner_r - py;
                 let dist = (dx * dx + dy * dy).sqrt();
                 bg_alpha = (corner_r + 0.5 - dist).clamp(0.0, 1.0);
+                if bg_alpha <= 0.0 {
+                    pixels[row_offset + x] = 0;
+                    continue;
+                }
+            }
+            // Soft horizontal fade along the left edge so the overlay blends
+            // seamlessly into the title bar with no hard vertical cut line.
+            if fade_w > 0.0 && px < fade_w {
+                let t = (px / fade_w).clamp(0.0, 1.0);
+                // Smoothstep curve for a clean visual transition.
+                bg_alpha *= t * t * (3.0 - 2.0 * t);
                 if bg_alpha <= 0.0 {
                     pixels[row_offset + x] = 0;
                     continue;
@@ -1219,6 +1450,16 @@ fn cursor_xy(lparam: LPARAM) -> (f32, f32) {
     (x, y)
 }
 
+fn local_cursor(rect: RECT, lparam: LPARAM) -> (f32, f32) {
+    let mut pt = POINT::default();
+    // SAFETY: Read-only pointer query with stack output.
+    if unsafe { GetCursorPos(&mut pt) }.is_ok() {
+        ((pt.x - rect.left) as f32, (pt.y - rect.top) as f32)
+    } else {
+        cursor_xy(lparam)
+    }
+}
+
 unsafe extern "system" fn overlay_wndproc(
     hwnd: HWND,
     msg: u32,
@@ -1283,45 +1524,51 @@ unsafe extern "system" fn overlay_wndproc(
             LRESULT(0)
         }
         WM_LBUTTONDOWN => {
-            let (px, py) = cursor_xy(lparam);
             let redraw = MANAGER.with_borrow_mut(|mgr| {
                 let target = *mgr.by_overlay.get(&(hwnd.0 as isize))?;
                 let style = mgr.style;
                 let state = mgr.overlays.get_mut(&target)?;
+                let (px, py) = local_cursor(state.rect, lparam);
                 let w = (state.rect.right - state.rect.left) as f32;
                 let h = (state.rect.bottom - state.rect.top) as f32;
                 let hit = hit_test_button(w, h, state.scale, style, px, py)?;
                 state.pressed = Some(hit);
+                state.hovered = true;
+                Some((*state, style))
+            });
+            if let Some((state, style)) = redraw {
+                // Capture outside the RefCell borrow: Windows may synchronously
+                // deliver WM_CAPTURECHANGED.
                 // SAFETY: Captures mouse for our own live overlay HWND.
                 unsafe {
                     SetCapture(hwnd);
                 }
-                Some((*state, style))
-            });
-            if let Some((state, style)) = redraw {
                 render_overlay(&state, style);
             }
             LRESULT(0)
         }
         WM_LBUTTONUP => {
-            let (px, py) = cursor_xy(lparam);
-            // SAFETY: Releases capture owned by our overlay window.
-            unsafe {
-                if GetCapture() == hwnd {
-                    let _ = ReleaseCapture();
-                }
-            }
+            // Read and clear `pressed` BEFORE calling ReleaseCapture(): releasing
+            // capture synchronously dispatches WM_CAPTURECHANGED, which would
+            // otherwise clear `state.pressed` and silently swallow every click.
             let outcome = MANAGER.with_borrow_mut(|mgr| {
                 let target = *mgr.by_overlay.get(&(hwnd.0 as isize))?;
                 let style = mgr.style;
                 let state = mgr.overlays.get_mut(&target)?;
                 let pressed = state.pressed.take()?;
+                let (px, py) = local_cursor(state.rect, lparam);
                 let w = (state.rect.right - state.rect.left) as f32;
                 let h = (state.rect.bottom - state.rect.top) as f32;
                 let released = hit_test_button(w, h, state.scale, style, px, py);
                 let action = (released == Some(pressed)).then_some((target, pressed));
                 Some((*state, style, action))
             });
+            // SAFETY: Releases capture owned by our overlay window, outside borrow.
+            unsafe {
+                if GetCapture() == hwnd {
+                    let _ = ReleaseCapture();
+                }
+            }
             if let Some((state, style, action)) = outcome {
                 render_overlay(&state, style);
                 if let Some((target, control)) = action {
@@ -1415,6 +1662,7 @@ mod tests {
             h,
             [32, 32, 32],
             8.0,
+            12.0,
             centers,
             radius,
             true,
@@ -1423,7 +1671,9 @@ mod tests {
         );
         // Very top-right pixel should be fully transparent (outside corner radius).
         assert_eq!(pixels[w - 1] >> 24, 0);
-        // Bottom-left pixel should be solid background.
-        assert_eq!(pixels[(h - 1) * w] >> 24, 255);
+        // Far left edge fades smoothly from transparent.
+        assert!((pixels[(h - 1) * w] >> 24) < 32);
+        // Past the fade width (under the native caption buttons), fully opaque.
+        assert_eq!(pixels[(h - 1) * w + 20] >> 24, 255);
     }
 }

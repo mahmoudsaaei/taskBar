@@ -1314,8 +1314,8 @@ impl Gfx {
         let strength = strength.clamp(0.0, 1.0);
         let (w, h) = (width as f32, height as f32);
         self.draw(width, height, |dc| {
-            let sheen_top = (if light { 0.50 } else { 0.20 }) * strength;
-            let rim_alpha = (if light { 0.70 } else { 0.30 }) * strength;
+            let sheen_top = (if light { 0.65 } else { 0.36 }) * strength;
+            let rim_alpha = (if light { 0.85 } else { 0.52 }) * strength;
             let stops = [
                 D2D1_GRADIENT_STOP {
                     position: 0.0,

@@ -350,6 +350,37 @@ impl Theme {
         }
     }
 
+    /// Enhances a preview panel with a configurable frosted-glass finish
+    /// driven by `window_preview_glass_strength` (0.0 to 1.0).
+    pub(crate) fn with_preview_glass(self, strength: f32) -> Self {
+        let strength = strength.clamp(0.0, 1.0);
+        let panel_tint = if self.light {
+            let alpha = (155.0 - 80.0 * strength).round().clamp(45.0, 220.0) as u8;
+            rgba(246, 250, 255, alpha)
+        } else {
+            let alpha = (155.0 - 85.0 * strength).round().clamp(45.0, 220.0) as u8;
+            rgba(26, 32, 42, alpha)
+        };
+        let sheen = (24.0 + 72.0 * strength).round().clamp(0.0, 120.0) as u8;
+        let rim_top = (120.0 + 135.0 * strength).round().clamp(0.0, 255.0) as u8;
+        let rim_mid = (36.0 + 54.0 * strength).round().clamp(0.0, 255.0) as u8;
+        let rim_bottom = (20.0 + 44.0 * strength).round().clamp(0.0, 255.0) as u8;
+        let rim_edge = (90.0 + 135.0 * strength).round().clamp(0.0, 255.0) as u8;
+        Self {
+            glass: if self.glass.has_backdrop() {
+                Glass::Blurred
+            } else {
+                Glass::Translucent
+            },
+            tint: panel_tint,
+            panel_tint,
+            lens: true,
+            sheen,
+            rim: [rim_top, rim_mid, rim_bottom, rim_edge],
+            ..self
+        }
+    }
+
     /// A fixed-size blurred panel using the owner's tint, coating and rim.
     pub fn panel(
         &self,
