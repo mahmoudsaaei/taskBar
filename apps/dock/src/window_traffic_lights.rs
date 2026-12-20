@@ -51,7 +51,7 @@ use windows::{
                 SWP_NOSIZE, SWP_SHOWWINDOW, SendMessageTimeoutW, SetWindowPos,
                 TITLEBARINFOEX, ULW_ALPHA, UpdateLayeredWindow, WINDOW_EX_STYLE,
                 WM_CAPTURECHANGED, WM_GETTITLEBARINFOEX, WM_LBUTTONDOWN, WM_LBUTTONUP,
-                WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSELEAVE, WNDCLASSW, WS_CAPTION,
+                WM_MOUSEACTIVATE, WM_MOUSEMOVE, WNDCLASSW, WS_CAPTION,
                 WS_CHILD, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
                 WS_POPUP, WS_SYSMENU,
             },
@@ -61,6 +61,8 @@ use windows::{
 };
 
 const OVERLAY_CLASS: PCWSTR = w!("MuelleWindowTrafficLights");
+/// Not exported by this `windows` metadata version.
+const WM_MOUSELEAVE: u32 = 0x02A3;
 const OVERLAY_EX_STYLE: WINDOW_EX_STYLE =
     WINDOW_EX_STYLE(WS_EX_LAYERED.0 | WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0);
 
