@@ -101,6 +101,12 @@ const MIN_TARGET_HEIGHT: f32 = 100.0;
 /// churn (visible flicker + lost sampled color) when the tracker briefly omits
 /// a window.
 const MAX_MISSED_SYNCS: u8 = 3;
+/// Number of consecutive transient ineligibility ticks (e.g. a WinUI 3 app
+/// briefly reporting `DWMWA_CLOAKED` during a transition) before hiding an
+/// already-visible overlay.
+const MAX_TRANSIENT_INELIGIBLE_SYNCS: u8 = 2;
+/// Minimum interval between `EVENT_OBJECT_REORDER`-driven restack passes.
+const REORDER_RESTACK_INTERVAL: Duration = Duration::from_millis(16);
 /// Number of `sync` passes to wait for a live caption-color sample before an
 /// overlay is first shown with a theme-fallback color.
 const MAX_UNSAMPLED_SYNCS: u8 = 2;
@@ -208,6 +214,9 @@ struct OverlayState {
     tracking_leave: bool,
     /// Consecutive `sync` passes in which the tracker did not list this window.
     missed_syncs: u8,
+    /// Consecutive `sync` passes in which a live window reported a transient
+    /// ineligibility reason (e.g. brief `DWMWA_CLOAKED` flicker).
+    ineligible_syncs: u8,
     /// `sync` passes spent waiting for a live caption-color sample before the
     /// first show.
     unsampled_syncs: u8,
@@ -235,7 +244,20 @@ enum GeometryOutcome {
     /// traffic lights randomly blink out.
     Transient,
     /// The window genuinely cannot carry traffic lights (too small, etc.).
-    Unsupported,
+    Unsupported(&'static str),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Eligibility {
+    Yes,
+    /// Brief DWM/visibility glitch that may clear on the next pass.
+    Transient(&'static str),
+    /// Definite exclusion (minimized, child, toolwindow, Muelle Settings, fullscreen).
+    No(&'static str),
+}
+
+fn should_hide_for_eligibility(visible: bool, transient: bool, consecutive: u8) -> bool {
+    !visible || !transient || consecutive >= MAX_TRANSIENT_INELIGIBLE_SYNCS
 }
 
 #[derive(Default)]
@@ -275,6 +297,8 @@ struct Manager {
     /// Set when an event arrived while `busy` was true so the outer pass
     /// schedules a single follow-up reconciliation.
     pending_reconcile: bool,
+    /// Last time `on_zorder_change` triggered a restack pass.
+    last_reorder_restack: Option<Instant>,
 }
 
 /// RAII guard for `Manager::busy`, guaranteeing release even on early return
@@ -426,11 +450,34 @@ fn restack_all() {
     }
 }
 
+/// Called on `EVENT_OBJECT_REORDER` (top-level window Z-order changed) so
+/// overlays stay pinned above their target even without a click or foreground
+/// event (for example when minimizing a window reveals another one underneath).
+pub fn on_zorder_change() {
+    let should_run = MANAGER.with_borrow_mut(|mgr| {
+        if !mgr.style.enabled || mgr.busy {
+            return false;
+        }
+        let now = Instant::now();
+        if mgr
+            .last_reorder_restack
+            .is_some_and(|last| now.duration_since(last) < REORDER_RESTACK_INTERVAL)
+        {
+            return false;
+        }
+        mgr.last_reorder_restack = Some(now);
+        true
+    });
+    if should_run {
+        restack_all();
+    }
+}
+
 fn restack_overlay(target: HWND, overlay: HWND) {
     if let Some(above) = insert_after_for_target(target, overlay) {
         // SAFETY: `overlay` is owned by this UI thread.
-        unsafe {
-            let _ = SetWindowPos(
+        if let Err(error) = unsafe {
+            SetWindowPos(
                 overlay,
                 Some(above),
                 0,
@@ -438,8 +485,17 @@ fn restack_overlay(target: HWND, overlay: HWND) {
                 0,
                 0,
                 SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
-            );
+            )
+        } {
+            debug_log(&format!(
+                "restack SetWindowPos failed for {:#x} above {above:?}: {error}",
+                target.0 as isize
+            ));
         }
+    }
+    // SAFETY: Read-only visibility query on our own overlay HWND.
+    if !unsafe { IsWindowVisible(overlay).as_bool() } {
+        request_fast_watchdog();
     }
 }
 
@@ -536,31 +592,35 @@ fn reconcile(tracked: &[(isize, bool)]) {
         for (&target, state) in mgr.overlays.iter_mut() {
             if !is_live_window(target) {
                 dead.push(target);
-            } else if present.contains(&target)
-                || is_minimized(target)
-                || is_eligible_target(target, true)
-            {
+            } else if present.contains(&target) || is_minimized(target) {
                 // A minimized window keeps its (hidden) overlay: destroying it
                 // lost the sampled colours, and the lights came back late and
                 // sometimes in a fallback colour when the window was restored.
-                // The same goes for a live window the enumeration happens to
-                // skip (Chromium frames): the dock lists it, the watchdog's
-                // scan does not, and the overlay was destroyed and rebuilt
-                // every couple of seconds.
                 state.missed_syncs = 0;
             } else {
-                // Not listed this pass: give it a short grace period instead of
-                // destroying (and later re-creating + re-sampling) the overlay.
-                state.missed_syncs = state.missed_syncs.saturating_add(1);
-                if state.missed_syncs >= MAX_MISSED_SYNCS {
-                    dead.push(target);
-                } else if state.visible && !is_eligible_target(target, true) {
-                    debug_log(&format!("hidden by reconcile (no longer eligible) {target:#x}"));
-                    state.visible = false;
-                    state.hovered = false;
-                    state.pressed = None;
-                    state.tracking_leave = false;
-                    to_hide.push(state.overlay);
+                match eligibility(target, true) {
+                    Eligibility::Yes | Eligibility::Transient(_) => {
+                        // Live window the enumeration briefly skipped (Chromium
+                        // frames, WinUI transitions): keep its overlay alive.
+                        state.missed_syncs = 0;
+                    }
+                    Eligibility::No(reason) => {
+                        // Not listed this pass: give it a short grace period
+                        // instead of destroying (and re-creating) the overlay.
+                        state.missed_syncs = state.missed_syncs.saturating_add(1);
+                        if state.missed_syncs >= MAX_MISSED_SYNCS {
+                            dead.push(target);
+                        } else if state.visible {
+                            debug_log(&format!(
+                                "hidden by reconcile ({reason}) {target:#x}"
+                            ));
+                            state.visible = false;
+                            state.hovered = false;
+                            state.pressed = None;
+                            state.tracking_leave = false;
+                            to_hide.push(state.overlay);
+                        }
+                    }
                 }
             }
         }
@@ -676,7 +736,7 @@ fn quick_check(
     let Some(frame) = tracker::visible_rect(target) else {
         return false;
     };
-    if !same_rect(frame, state.frame) || !is_eligible_target(target, true) {
+    if !same_rect(frame, state.frame) || !matches!(eligibility(target, true), Eligibility::Yes) {
         return false;
     }
     // SAFETY: Read-only visibility query on an overlay owned by this thread.
@@ -763,7 +823,7 @@ fn run_due_resample(target: isize, style: Style) {
 }
 
 /// Top-level windows that can carry traffic lights, whether or not the dock
-/// lists them. Only the cheap checks happen here; `is_eligible_target` does
+/// lists them. Only the cheap checks happen here; `eligibility` does
 /// the rest when an overlay is first made.
 fn discover_windows() -> Vec<isize> {
     unsafe extern "system" fn collect(hwnd: HWND, list: LPARAM) -> BOOL {
@@ -938,18 +998,19 @@ pub fn on_minimize_end(hwnd: isize) {
         request_fast_watchdog();
         return;
     };
-    let (tracked, style, foreground) = MANAGER.with_borrow(|mgr| {
+    let (tracked, style, foreground, has_overlay) = MANAGER.with_borrow(|mgr| {
         (
             mgr.style.enabled,
             mgr.style,
             mgr.foreground,
+            mgr.overlays.contains_key(&hwnd),
         )
     });
     if !tracked {
         return;
     }
     request_fast_watchdog();
-    sync_target(hwnd, false, hwnd == foreground, style, false, true);
+    sync_target(hwnd, false, hwnd == foreground, style, has_overlay, true);
 }
 
 /// Immediately hides the overlay for a window that is about to minimize.
@@ -968,6 +1029,10 @@ pub fn on_minimize_start(hwnd: isize) {
     });
     if let Some(overlay) = overlay {
         hide_hwnd(overlay);
+        // Re-stack remaining visible overlays right away so the window
+        // uncovered underneath keeps its traffic lights on top.
+        restack_all();
+        request_fast_watchdog();
     }
 }
 
@@ -1045,7 +1110,7 @@ pub fn on_theme_changed() {
         return;
     };
     for target in targets {
-        sync_target(target, false, target == foreground, style, false, false);
+        sync_target(target, false, target == foreground, style, true, false);
     }
 }
 
@@ -1075,13 +1140,40 @@ fn sync_target(
     let prev_height = MANAGER.with_borrow(|mgr| {
         mgr.overlays
             .get(&target)
-            .filter(|s| s.visible)
             .map(|s| s.rect.bottom - s.rect.top)
+            .filter(|&h| h > 0)
     });
-    let geometry = if minimized || !is_eligible_target(target, fast_path) {
-        GeometryOutcome::Unsupported
+    let geometry = if minimized {
+        GeometryOutcome::Unsupported("minimized")
     } else {
-        compute_geometry(target, prev_height)
+        match eligibility(target, fast_path) {
+            Eligibility::Yes => {
+                MANAGER.with_borrow_mut(|mgr| {
+                    if let Some(slot) = mgr.overlays.get_mut(&target) {
+                        slot.ineligible_syncs = 0;
+                    }
+                });
+                compute_geometry(target, prev_height)
+            }
+            Eligibility::Transient(reason) => {
+                let hide = MANAGER.with_borrow_mut(|mgr| {
+                    let Some(slot) = mgr.overlays.get_mut(&target) else {
+                        return true;
+                    };
+                    slot.ineligible_syncs = slot.ineligible_syncs.saturating_add(1);
+                    should_hide_for_eligibility(
+                        slot.visible,
+                        true,
+                        slot.ineligible_syncs,
+                    )
+                });
+                if !hide {
+                    return;
+                }
+                GeometryOutcome::Unsupported(reason)
+            }
+            Eligibility::No(reason) => GeometryOutcome::Unsupported(reason),
+        }
     };
 
     let geom = match geometry {
@@ -1093,7 +1185,7 @@ fn sync_target(
             }
             return;
         }
-        GeometryOutcome::Unsupported => {
+        GeometryOutcome::Unsupported(reason) => {
             let overlay = MANAGER.with_borrow_mut(|mgr| {
                 let state = mgr.overlays.get_mut(&target)?;
                 if !state.visible {
@@ -1107,8 +1199,7 @@ fn sync_target(
             });
             if let Some(overlay) = overlay {
                 debug_log(&format!(
-                    "overlay hidden for {target:#x} (minimized={minimized}, eligible={})",
-                    is_eligible_target(target, fast_path)
+                    "overlay hidden for {target:#x} (reason={reason})"
                 ));
                 hide_hwnd(overlay);
             }
@@ -1144,6 +1235,7 @@ fn sync_target(
                 pressed: None,
                 tracking_leave: false,
                 missed_syncs: 0,
+                ineligible_syncs: 0,
                 unsampled_syncs: 0,
                 bg_cache: [None, None],
                 resample_at: None,
@@ -1346,8 +1438,12 @@ fn sync_target(
             }
         });
         debug_log(&format!(
-            "overlay shown for {target:#x} (colour live={}, was_state={}, was_hwnd={}, after_hwnd={})",
-            state.bg_sampled, state.visible, was_hwnd_visible, after_hwnd_visible
+            "overlay shown for {target:#x} (colour live={}, was_state={}, was_hwnd={}, after_hwnd={}, above={above:?}, target_topmost={})",
+            state.bg_sampled,
+            state.visible,
+            was_hwnd_visible,
+            after_hwnd_visible,
+            is_topmost(HWND(target as *mut _))
         ));
     }
 }
@@ -1369,7 +1465,7 @@ fn update_target_state(target: isize, active: bool, style: Style) {
         return;
     };
     if !state.visible {
-        sync_target(target, false, active, style, false, false);
+        sync_target(target, false, active, style, true, false);
         return;
     }
     let active_changed = state.active != active;
@@ -1434,18 +1530,11 @@ fn is_live_window(hwnd: isize) -> bool {
     unsafe { IsWindow(Some(HWND(hwnd as *mut _))).as_bool() }
 }
 
-fn is_eligible_target(target: isize, fast_path: bool) -> bool {
-    let hwnd = HWND(target as *mut _);
-    // SAFETY: Read-only Win32 attribute queries on `hwnd`.
+fn is_cloaked(hwnd: HWND) -> bool {
+    let mut cloaked = 0u32;
+    // SAFETY: Read-only DWM attribute query on `hwnd`.
     unsafe {
-        if !IsWindow(Some(hwnd)).as_bool()
-            || !IsWindowVisible(hwnd).as_bool()
-            || IsIconic(hwnd).as_bool()
-        {
-            return false;
-        }
-        let mut cloaked = 0u32;
-        if DwmGetWindowAttribute(
+        DwmGetWindowAttribute(
             hwnd,
             DWMWA_CLOAKED,
             (&raw mut cloaked).cast(),
@@ -1453,32 +1542,55 @@ fn is_eligible_target(target: isize, fast_path: bool) -> bool {
         )
         .is_ok()
             && cloaked != 0
-        {
-            return false;
+    }
+}
+
+fn is_topmost(hwnd: HWND) -> bool {
+    // SAFETY: Read-only window style query on `hwnd`.
+    unsafe { (GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0) != 0 }
+}
+
+fn eligibility(target: isize, fast_path: bool) -> Eligibility {
+    let hwnd = HWND(target as *mut _);
+    // SAFETY: Read-only Win32 attribute queries on `hwnd`.
+    unsafe {
+        if !IsWindow(Some(hwnd)).as_bool() {
+            return Eligibility::No("not-window");
+        }
+        if IsIconic(hwnd).as_bool() {
+            return Eligibility::No("iconic");
+        }
+        if !IsWindowVisible(hwnd).as_bool() {
+            return Eligibility::Transient("not-visible");
+        }
+        if is_cloaked(hwnd) {
+            return Eligibility::Transient("cloaked");
         }
         if !fast_path {
             let mut pid = 0u32;
             GetWindowThreadProcessId(hwnd, Some(&mut pid));
             if pid == 0 || pid == GetCurrentProcessId() {
-                return false;
+                return Eligibility::No("own-pid");
             }
             match tracker::process_image(pid) {
                 // Elevated or protected processes cannot be queried, and
                 // (UIPI) would ignore the close/minimize/maximize requests the
                 // buttons send: lights that do nothing are worse than none.
-                None => return false,
+                None => return Eligibility::No("no-image"),
                 // Muelle Settings already draws its own macOS traffic lights.
-                Some(image) if is_muelle_settings(&image) => return false,
+                Some(image) if is_muelle_settings(&image) => {
+                    return Eligibility::No("muelle-settings");
+                }
                 Some(_) => {}
             }
         }
         let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
         let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
         if style & WS_CHILD.0 != 0 {
-            return false;
+            return Eligibility::No("child");
         }
         if ex_style & (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0) != 0 {
-            return false;
+            return Eligibility::No("tool-or-noactivate");
         }
         // Accept both classic captioned windows and modern frameless/custom-chrome
         // apps (Discord, Spotify, Telegram, Electron, WinUI 3, Qt, etc.).
@@ -1488,12 +1600,12 @@ fn is_eligible_target(target: isize, fast_path: bool) -> bool {
             | WS_MAXIMIZEBOX.0
             | WS_THICKFRAME.0;
         if style & window_controls_mask == 0 {
-            return false;
+            return Eligibility::No("no-controls");
         }
         if is_fullscreen_window(hwnd) {
-            return false;
+            return Eligibility::No("fullscreen");
         }
-        true
+        Eligibility::Yes
     }
 }
 
@@ -1590,7 +1702,7 @@ fn compute_geometry(target: isize, prev_height: Option<i32>) -> GeometryOutcome 
     let frame_w = visible.right - visible.left;
     let frame_h = visible.bottom - visible.top;
     if (frame_w as f32) < MIN_TARGET_WIDTH * scale || (frame_h as f32) < MIN_TARGET_HEIGHT * scale {
-        return GeometryOutcome::Unsupported;
+        return GeometryOutcome::Unsupported("too-small");
     }
 
     // SAFETY: Read-only maximize query.
@@ -1894,8 +2006,8 @@ fn fallback_buttons_rect(
 fn insert_after_for_target(target: HWND, overlay: HWND) -> Option<HWND> {
     // SAFETY: Read-only Z-order traversal and style queries.
     unsafe {
-        let target_topmost = (GetWindowLongW(target, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0) != 0;
-        let overlay_topmost = (GetWindowLongW(overlay, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0) != 0;
+        let target_topmost = is_topmost(target);
+        let overlay_topmost = is_topmost(overlay);
         if overlay_topmost && !target_topmost {
             return Some(HWND_NOTOPMOST);
         }
@@ -1919,10 +2031,9 @@ fn insert_after_for_target(target: HWND, overlay: HWND) -> Option<HWND> {
             if prev == overlay {
                 return None;
             }
-            // Ignore hidden helper/tooltip windows so we never pin under one.
-            if IsWindowVisible(prev).as_bool() {
-                let prev_topmost =
-                    (GetWindowLongW(prev, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0) != 0;
+            // Ignore hidden or DWM-cloaked helper windows so we never pin under one.
+            if IsWindowVisible(prev).as_bool() && !is_cloaked(prev) {
+                let prev_topmost = is_topmost(prev);
                 if prev_topmost != target_topmost {
                     return Some(if target_topmost {
                         HWND_TOPMOST
@@ -2751,5 +2862,13 @@ mod tests {
             mgr.style.enabled = false;
             mgr.desktop_dirty = false;
         });
+    }
+
+    #[test]
+    fn transient_ineligibility_waits_before_hiding_visible_overlay() {
+        assert!(!should_hide_for_eligibility(true, true, 1));
+        assert!(should_hide_for_eligibility(true, true, MAX_TRANSIENT_INELIGIBLE_SYNCS));
+        assert!(should_hide_for_eligibility(true, false, 1));
+        assert!(should_hide_for_eligibility(false, true, 1));
     }
 }

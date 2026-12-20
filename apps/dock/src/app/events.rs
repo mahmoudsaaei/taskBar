@@ -45,6 +45,8 @@ use super::{
 };
 
 const BACKDROP_REFRESH: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 11;
+/// Not exported under all feature sets; matches Win32 `EVENT_OBJECT_REORDER`.
+const EVENT_OBJECT_REORDER: u32 = 0x8004;
 static BACKDROP_PENDING: AtomicBool = AtomicBool::new(false);
 /// The displays or a dock window's scale changed since the dock was last
 /// rebuilt. Windows then moves and rescales the dock's windows itself, and
@@ -155,6 +157,10 @@ pub(super) unsafe extern "system" fn on_win_event(
             launcher::follow_hidden_icons(hwnd);
             launcher::follow_panel(hwnd);
             launcher::handle_hidden_icons_tooltip(hwnd);
+        }
+    } else if event == EVENT_OBJECT_REORDER {
+        if child == 0 {
+            crate::window_traffic_lights::on_zorder_change();
         }
     } else if event == EVENT_SYSTEM_MOVESIZEEND {
         crate::window_traffic_lights::on_location_change(hwnd.0 as isize);

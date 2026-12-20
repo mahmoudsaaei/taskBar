@@ -514,6 +514,19 @@ pub fn run() -> Result<()> {
             WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
         );
         SHOW_HOOK.store(show_hook.0 as isize, Ordering::Relaxed);
+        // Track top-level Z-order changes so traffic-light overlays stay pinned
+        // above their target windows even without a click or focus event.
+        const EVENT_OBJECT_REORDER: u32 = 0x8004;
+        let reorder_hook = SetWinEventHook(
+            EVENT_OBJECT_REORDER,
+            EVENT_OBJECT_REORDER,
+            None,
+            Some(on_win_event),
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+        );
+        REORDER_HOOK.store(reorder_hook.0 as isize, Ordering::Relaxed);
         LAST_FRONT.store(tracker::foreground_window(), Ordering::Relaxed);
         let target: IDropTarget = DropTarget.into();
         RegisterDragDrop(input, &target).context("inicio: registrar arrastrar/soltar")?;
@@ -556,6 +569,7 @@ pub fn run() -> Result<()> {
             &LOCATION_HOOK,
             &MOVESIZE_HOOK,
             &SHOW_HOOK,
+            &REORDER_HOOK,
         ] {
             let _ = UnhookWinEvent(HWINEVENTHOOK(hook.load(Ordering::Relaxed) as *mut _));
         }
