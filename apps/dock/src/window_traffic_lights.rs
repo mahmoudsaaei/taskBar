@@ -38,7 +38,7 @@ use windows::{
             Threading::GetCurrentProcessId,
         },
         UI::{
-            HiDpi::GetDpiForWindow,
+            HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI},
             Input::KeyboardAndMouse::{
                 GetCapture, ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
             },
@@ -84,6 +84,20 @@ const LEFT_FADE_WIDTH: f32 = 12.0;
 /// Minimum target window dimensions (logical px) to receive traffic lights.
 const MIN_TARGET_WIDTH: f32 = 240.0;
 const MIN_TARGET_HEIGHT: f32 = 100.0;
+/// Number of consecutive `sync` passes a live window may be missing from the
+/// tracker list before its overlay is destroyed. Prevents destroy/recreate
+/// churn (visible flicker + lost sampled color) when the tracker briefly omits
+/// a window.
+const MAX_MISSED_SYNCS: u8 = 3;
+/// Number of `sync` passes to wait for a live caption-color sample before an
+/// overlay is first shown with a theme-fallback color.
+const MAX_UNSAMPLED_SYNCS: u8 = 3;
+/// A new live-sampled background must differ from the current one by at least
+/// this much (sum of channel deltas) before it replaces it. Absorbs Mica /
+/// acrylic gradients and anti-aliasing noise that otherwise cause color flicker.
+const BG_HYSTERESIS: i32 = 12;
+/// Upper bound for the Z-order walk in `insert_after_for_target`.
+const MAX_ZORDER_WALK: usize = 4096;
 
 /// Left-to-right display order matching Windows muscle memory and the design:
 /// Green (Maximize/Restore), Yellow (Minimize), Red (Close).
@@ -150,6 +164,23 @@ struct OverlayState {
     hovered: bool,
     pressed: Option<WindowControl>,
     tracking_leave: bool,
+    /// Consecutive `sync` passes in which the tracker did not list this window.
+    missed_syncs: u8,
+    /// `sync` passes spent waiting for a live caption-color sample before the
+    /// first show.
+    unsampled_syncs: u8,
+}
+
+/// Result of measuring where the overlay should sit.
+enum GeometryOutcome {
+    /// Fresh geometry is available.
+    Ready(OverlayGeometry),
+    /// A query failed transiently (window busy / DWM hiccup). The existing
+    /// overlay must be left exactly as it is: hiding it here is what made the
+    /// traffic lights randomly blink out.
+    Transient,
+    /// The window genuinely cannot carry traffic lights (too small, etc.).
+    Unsupported,
 }
 
 #[derive(Default)]
@@ -211,13 +242,29 @@ pub fn sync(windows: &[TrackedWindow]) {
     MANAGER.with_borrow_mut(|mgr| mgr.foreground = front);
 
     let tracked_set: HashSet<isize> = windows.iter().map(|w| w.hwnd).collect();
-    let stale: Vec<HWND> = MANAGER.with_borrow_mut(|mgr| {
-        let dead: Vec<isize> = mgr
-            .overlays
-            .keys()
-            .copied()
-            .filter(|hwnd| !tracked_set.contains(hwnd) || !is_live_window(*hwnd))
-            .collect();
+    let (stale, to_hide): (Vec<HWND>, Vec<HWND>) = MANAGER.with_borrow_mut(|mgr| {
+        let mut dead: Vec<isize> = Vec::new();
+        let mut to_hide: Vec<HWND> = Vec::new();
+        for (&target, state) in mgr.overlays.iter_mut() {
+            if !is_live_window(target) {
+                dead.push(target);
+            } else if tracked_set.contains(&target) {
+                state.missed_syncs = 0;
+            } else {
+                // Not listed this pass: give it a short grace period instead of
+                // destroying (and later re-creating + re-sampling) the overlay.
+                state.missed_syncs = state.missed_syncs.saturating_add(1);
+                if state.missed_syncs >= MAX_MISSED_SYNCS {
+                    dead.push(target);
+                } else if state.visible && !is_eligible_target(target, true) {
+                    state.visible = false;
+                    state.hovered = false;
+                    state.pressed = None;
+                    state.tracking_leave = false;
+                    to_hide.push(state.overlay);
+                }
+            }
+        }
         let mut destroyed = Vec::with_capacity(dead.len());
         for target in dead {
             if let Some(state) = mgr.overlays.remove(&target) {
@@ -225,8 +272,13 @@ pub fn sync(windows: &[TrackedWindow]) {
                 destroyed.push(state.overlay);
             }
         }
-        destroyed
+        (destroyed, to_hide)
     });
+    // Win32 calls happen outside the RefCell borrow: hiding/destroying a window
+    // that owns mouse capture synchronously re-enters `overlay_wndproc`.
+    for hwnd in to_hide {
+        hide_hwnd(hwnd);
+    }
     for hwnd in stale {
         destroy_hwnd(hwnd);
     }
@@ -315,8 +367,11 @@ pub fn on_window_redraw(hwnd: isize) {
     let Some((mut state, style)) = entry else {
         return;
     };
-    let (next_bg, sampled_live) = sample_caption_bg(hwnd, state.rect, false);
+    let (sampled_bg, sampled_now) = sample_caption_bg(hwnd, state.rect, false);
+    let (next_bg, sampled_live) =
+        resolve_bg(state.bg_color, state.bg_sampled, sampled_bg, sampled_now);
     if next_bg != state.bg_color || state.bg_sampled != sampled_live {
+        let color_changed = next_bg != state.bg_color;
         state.bg_color = next_bg;
         state.bg_sampled = sampled_live;
         MANAGER.with_borrow_mut(|mgr| {
@@ -325,7 +380,9 @@ pub fn on_window_redraw(hwnd: isize) {
                 slot.bg_sampled = sampled_live;
             }
         });
-        render_overlay(&state, style);
+        if color_changed {
+            render_overlay(&state, style);
+        }
     }
 }
 
@@ -370,27 +427,32 @@ fn sync_target(target: isize, minimized: bool, active: bool, style: Style, fast_
             .map(|s| s.rect.bottom - s.rect.top)
     });
     let geometry = if minimized || !is_eligible_target(target, fast_path) {
-        None
+        GeometryOutcome::Unsupported
     } else {
         compute_geometry(target, prev_height)
     };
 
-    let Some(geom) = geometry else {
-        let overlay = MANAGER.with_borrow_mut(|mgr| {
-            let state = mgr.overlays.get_mut(&target)?;
-            if !state.visible {
-                return None;
+    let geom = match geometry {
+        GeometryOutcome::Ready(geom) => geom,
+        // Transient measurement failure: keep whatever is on screen.
+        GeometryOutcome::Transient => return,
+        GeometryOutcome::Unsupported => {
+            let overlay = MANAGER.with_borrow_mut(|mgr| {
+                let state = mgr.overlays.get_mut(&target)?;
+                if !state.visible {
+                    return None;
+                }
+                state.visible = false;
+                state.hovered = false;
+                state.pressed = None;
+                state.tracking_leave = false;
+                Some(state.overlay)
+            });
+            if let Some(overlay) = overlay {
+                hide_hwnd(overlay);
             }
-            state.visible = false;
-            state.hovered = false;
-            state.pressed = None;
-            state.tracking_leave = false;
-            Some(state.overlay)
-        });
-        if let Some(overlay) = overlay {
-            hide_hwnd(overlay);
+            return;
         }
-        return;
     };
 
     let existing = MANAGER.with_borrow(|mgr| mgr.overlays.get(&target).copied());
@@ -414,6 +476,8 @@ fn sync_target(target: isize, minimized: bool, active: bool, style: Style, fast_
                 hovered: false,
                 pressed: None,
                 tracking_leave: false,
+                missed_syncs: 0,
+                unsampled_syncs: 0,
             };
             MANAGER.with_borrow_mut(|mgr| {
                 mgr.by_overlay.insert(overlay.0 as isize, target);
@@ -437,12 +501,13 @@ fn sync_target(target: isize, minimized: bool, active: bool, style: Style, fast_
     let mut color_changed = false;
 
     if need_sample {
-        let (next_bg, sampled_live) = sample_caption_bg(target, geom.rect, !state.visible);
-        if next_bg != state.bg_color || state.bg_sampled != sampled_live {
-            color_changed = next_bg != state.bg_color;
-            state.bg_color = next_bg;
-            state.bg_sampled = sampled_live;
-        }
+        let (sampled_bg, sampled_now) = sample_caption_bg(target, geom.rect, !state.visible);
+        // A failed or noisy sample must never overwrite a good live color.
+        let (next_bg, sampled_live) =
+            resolve_bg(state.bg_color, state.bg_sampled, sampled_bg, sampled_now);
+        color_changed = next_bg != state.bg_color;
+        state.bg_color = next_bg;
+        state.bg_sampled = sampled_live;
     }
 
     let need_render = !state.visible || size_changed || active_changed || color_changed;
@@ -452,6 +517,17 @@ fn sync_target(target: isize, minimized: bool, active: bool, style: Style, fast_
     state.maximized = geom.maximized;
     state.active = active;
 
+    // Do not flash a theme-fallback colored block over a title bar we could not
+    // sample yet (e.g. the caption is covered by another window): wait a few
+    // passes for a live sample before showing for the first time.
+    let mut hold_back = false;
+    if state.bg_sampled {
+        state.unsampled_syncs = 0;
+    } else if !state.visible && state.unsampled_syncs < MAX_UNSAMPLED_SYNCS {
+        state.unsampled_syncs += 1;
+        hold_back = true;
+    }
+
     MANAGER.with_borrow_mut(|mgr| {
         if let Some(slot) = mgr.overlays.get_mut(&target) {
             slot.rect = state.rect;
@@ -460,8 +536,12 @@ fn sync_target(target: isize, minimized: bool, active: bool, style: Style, fast_
             slot.active = state.active;
             slot.bg_color = state.bg_color;
             slot.bg_sampled = state.bg_sampled;
+            slot.unsampled_syncs = state.unsampled_syncs;
         }
     });
+    if hold_back {
+        return;
+    }
 
     if need_render {
         render_overlay(&state, style);
@@ -496,8 +576,8 @@ fn sync_target(target: isize, minimized: bool, active: bool, style: Style, fast_
     };
 
     // SAFETY: `state.overlay` is owned by this UI thread.
-    unsafe {
-        let _ = SetWindowPos(
+    let positioned = unsafe {
+        SetWindowPos(
             state.overlay,
             above,
             state.rect.left,
@@ -513,10 +593,13 @@ fn sync_target(target: isize, minimized: bool, active: bool, style: Style, fast_
                 0
             },
             flags,
-        );
-    }
+        )
+        .is_ok()
+    };
 
-    if !was_visible {
+    // Only mark the overlay visible once Windows actually showed it; otherwise
+    // the next sync retries instead of believing a hidden overlay is on screen.
+    if !was_visible && positioned {
         MANAGER.with_borrow_mut(|mgr| {
             if let Some(slot) = mgr.overlays.get_mut(&target) {
                 slot.visible = true;
@@ -535,7 +618,8 @@ fn update_target_state(target: isize, active: bool, style: Style) {
     }
     let active_changed = state.active != active;
     let (next_bg, sampled_live) = if active_changed || !state.bg_sampled {
-        sample_caption_bg(target, state.rect, false)
+        let (sampled_bg, sampled_now) = sample_caption_bg(target, state.rect, false);
+        resolve_bg(state.bg_color, state.bg_sampled, sampled_bg, sampled_now)
     } else {
         (state.bg_color, state.bg_sampled)
     };
@@ -688,9 +772,22 @@ fn is_fullscreen_window(hwnd: HWND) -> bool {
 }
 
 fn window_scale(hwnd: HWND) -> f32 {
-    // SAFETY: Read-only DPI query.
-    let dpi = unsafe { GetDpiForWindow(hwnd) };
-    if dpi == 0 { 1.0 } else { dpi as f32 / 96.0 }
+    // SAFETY: Read-only DPI queries.
+    unsafe {
+        // The monitor's effective DPI is what the user actually sees. Legacy
+        // DPI-unaware / system-aware windows report a stale value from
+        // `GetDpiForWindow` (often 96) while DWM bitmap-scales their native
+        // caption buttons, which made the overlay too small to cover them.
+        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let (mut dpi_x, mut dpi_y) = (0u32, 0u32);
+        if GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y).is_ok()
+            && dpi_x != 0
+        {
+            return dpi_x as f32 / 96.0;
+        }
+        let dpi = GetDpiForWindow(hwnd);
+        if dpi == 0 { 1.0 } else { dpi as f32 / 96.0 }
+    }
 }
 
 fn window_class(hwnd: HWND) -> String {
@@ -700,14 +797,16 @@ fn window_class(hwnd: HWND) -> String {
     String::from_utf16_lossy(&buf[..len])
 }
 
-fn compute_geometry(target: isize, prev_height: Option<i32>) -> Option<OverlayGeometry> {
+fn compute_geometry(target: isize, prev_height: Option<i32>) -> GeometryOutcome {
     let hwnd = HWND(target as *mut _);
-    let visible = tracker::visible_rect(target)?;
+    let Some(visible) = tracker::visible_rect(target) else {
+        return GeometryOutcome::Transient;
+    };
     let scale = window_scale(hwnd).max(0.5);
     let frame_w = visible.right - visible.left;
     let frame_h = visible.bottom - visible.top;
     if (frame_w as f32) < MIN_TARGET_WIDTH * scale || (frame_h as f32) < MIN_TARGET_HEIGHT * scale {
-        return None;
+        return GeometryOutcome::Unsupported;
     }
 
     // SAFETY: Read-only maximize query.
@@ -717,9 +816,9 @@ fn compute_geometry(target: isize, prev_height: Option<i32>) -> Option<OverlayGe
         .unwrap_or_else(|| fallback_buttons_rect(hwnd, target, &class, visible, scale, maximized, prev_height));
 
     if rect.right <= rect.left || rect.bottom <= rect.top {
-        return None;
+        return GeometryOutcome::Transient;
     }
-    Some(OverlayGeometry {
+    GeometryOutcome::Ready(OverlayGeometry {
         rect,
         scale,
         maximized,
@@ -876,7 +975,9 @@ fn detect_caption_height(
         dy += step;
     }
 
-    let chosen = detected.unwrap_or(fallback_h);
+    // If no edge was found this time (probe hit another window, similar colors,
+    // ...), keep the previous height instead of jumping to the generic fallback.
+    let chosen = detected.or(prev_h).unwrap_or(fallback_h);
     if let Some(prev) = prev_h
         && (chosen - prev).abs() <= 2
     {
@@ -957,12 +1058,21 @@ fn insert_after_for_target(target: HWND, overlay: HWND) -> Option<HWND> {
     unsafe {
         let target_topmost = (GetWindowLongW(target, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0) != 0;
         let mut cursor = GetWindow(target, GW_HWNDPREV);
-        for _ in 0..24 {
+        let mut steps = 0usize;
+        loop {
             let Ok(prev) = cursor else {
                 break;
             };
             if prev.0.is_null() {
                 break;
+            }
+            // Many hidden top-level windows can sit above a background window.
+            // Giving up early and falling back to HWND_TOP used to float the
+            // overlay above windows that were covering its target. If the walk
+            // is somehow too long, leave the overlay where it is instead.
+            steps += 1;
+            if steps > MAX_ZORDER_WALK {
+                return None;
             }
             if prev == overlay {
                 return None;
@@ -1061,6 +1171,26 @@ fn sample_caption_bg(target: isize, rect: RECT, allow_inside: bool) -> ([u8; 3],
     // 4. Last-resort theme fallback; keep `sampled_live = false` so we retry
     //    once the window paints and is unobstructed.
     (fallback_caption_bg(target), false)
+}
+
+/// Decides whether a freshly sampled caption color should replace the current
+/// one. Returns the `(color, sampled_live)` pair to store.
+///
+/// * A fallback (non-live) sample never replaces a previously sampled live
+///   color: this was the cause of the overlay background randomly turning
+///   dark-gray / light-gray whenever the title bar was covered or unreadable.
+/// * A live sample that is only marginally different is ignored (hysteresis),
+///   so Mica/acrylic gradients and anti-aliasing don't cause color flicker.
+fn resolve_bg(
+    current: [u8; 3],
+    current_live: bool,
+    next: [u8; 3],
+    next_live: bool,
+) -> ([u8; 3], bool) {
+    if current_live && (!next_live || color_distance(current, next) < BG_HYSTERESIS) {
+        return (current, true);
+    }
+    (next, next_live)
 }
 
 fn color_distance(a: [u8; 3], b: [u8; 3]) -> i32 {
