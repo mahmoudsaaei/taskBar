@@ -107,9 +107,6 @@ const MAX_MISSED_SYNCS: u8 = 3;
 const MAX_TRANSIENT_INELIGIBLE_SYNCS: u8 = 2;
 /// Minimum interval between `EVENT_OBJECT_REORDER`-driven restack passes.
 const REORDER_RESTACK_INTERVAL: Duration = Duration::from_millis(16);
-/// Number of `sync` passes to wait for a live caption-color sample before an
-/// overlay is first shown with a theme-fallback color.
-const MAX_UNSAMPLED_SYNCS: u8 = 2;
 /// A new live-sampled background must differ from the current one by at least
 /// this much (sum of channel deltas) before it replaces it. Absorbs Mica /
 /// acrylic gradients and anti-aliasing noise that otherwise cause color flicker.
@@ -118,11 +115,10 @@ const BG_HYSTERESIS: i32 = 12;
 const MAX_ZORDER_WALK: usize = 4096;
 /// How often the watchdog re-checks every overlay (and looks for new windows).
 const WATCHDOG_MS: u32 = 500;
-/// The faster cadence used for a moment after a window is restored or while an
-/// overlay waits for its first colour sample, so the lights come back at once
-/// instead of up to a second and a half later.
-const FAST_WATCHDOG_MS: u32 = 100;
-/// How often the mouse buttons are polled (a trivial key-state read).
+/// The faster cadence used for a moment after a window is shown, minimized,
+/// restored, or while an overlay waits for its first live colour sample.
+const FAST_WATCHDOG_MS: u32 = 40;
+/// How often the mouse buttons (and in-flight minimize hides) are polled.
 const CLICK_POLL_MS: u32 = 20;
 /// After a button goes down or up, the overlays are restacked on every poll
 /// for this long. Clicking a window raises it, which put it above its own
@@ -135,12 +131,19 @@ const FAST_WINDOW: Duration = Duration::from_millis(2500);
 /// afterwards, once DWM has finished fading its title bar between the two
 /// colours. Sampling at the instant of the change read the old colour.
 const RESAMPLE_DELAY: Duration = Duration::from_millis(280);
+/// After a window starts minimizing or restoring, pause live screen sampling
+/// briefly so a shrinking click-through `stand_in` or DWM fade of a light
+/// window cannot bleed into a dark window uncovered underneath.
+const COLOR_SAMPLE_COOLDOWN: Duration = Duration::from_millis(450);
+/// Maximum time to keep a minimizing window's overlay visible while waiting
+/// for `IsIconic` / hide / cloak to confirm the window has left the screen.
+const MINIMIZE_HIDE_TIMEOUT: Duration = Duration::from_millis(250);
 /// How often we re-verify virtual desktop membership when no cloak/uncloak
 /// event has arrived (keeps COM STA message pumping off the hot path).
 const DESKTOP_CHECK_INTERVAL: Duration = Duration::from_secs(3);
 /// Minimum interval between live caption-color retries for a visible overlay
-/// that is still using a fallback or class-borrowed color.
-const UNSAMPLE_RETRY_INTERVAL: Duration = Duration::from_millis(500);
+/// that is still using a fallback color.
+const UNSAMPLE_RETRY_INTERVAL: Duration = Duration::from_millis(150);
 /// A window the watchdog found but could not give an overlay is not looked at
 /// again for this long.
 const REJECT_TTL: Duration = Duration::from_secs(1);
@@ -217,9 +220,9 @@ struct OverlayState {
     /// Consecutive `sync` passes in which a live window reported a transient
     /// ineligibility reason (e.g. brief `DWMWA_CLOAKED` flicker).
     ineligible_syncs: u8,
-    /// `sync` passes spent waiting for a live caption-color sample before the
-    /// first show.
-    unsampled_syncs: u8,
+    /// When the target started minimizing; the overlay stays up until the
+    /// window is actually iconic/hidden/cloaked (or `MINIMIZE_HIDE_TIMEOUT`).
+    minimizing_at: Option<Instant>,
     /// The last live caption colour seen for `[inactive, active]`, so a
     /// window changing state gets its colour back at once instead of
     /// depending on a sample taken in the middle of DWM's fade.
@@ -270,16 +273,15 @@ struct Manager {
     foreground: isize,
     /// Thread timer of the watchdog; zero when it is not running.
     timer: usize,
-    /// The last live caption colour seen per window class and active state:
-    /// a window that cannot be sampled yet (covered by another one) borrows
-    /// it instead of staying without lights.
-    class_colors: HashMap<(String, bool), [u8; 3]>,
     /// Current period of that timer, in milliseconds.
     watchdog_ms: u32,
     /// Thread timer that polls the mouse buttons; zero when not running.
     click_timer: usize,
     buttons_down: bool,
     burst_until: Option<Instant>,
+    /// Until when live caption screen sampling is paused (during minimize/restore
+    /// transitions so fading windows cannot bleed into uncovered windows).
+    color_sample_hold_until: Option<Instant>,
     /// Until when the watchdog runs at `FAST_WATCHDOG_MS`.
     fast_until: Option<Instant>,
     /// Windows the watchdog found but could not give an overlay, and when.
@@ -421,16 +423,83 @@ unsafe extern "system" fn click_proc(_: HWND, _: u32, _: usize, _: u32) {
             || (GetAsyncKeyState(i32::from(VK_RBUTTON.0)) as u16 & 0x8000) != 0
     };
     let now = Instant::now();
-    let run = MANAGER.with_borrow_mut(|mgr| {
+    let (run, minimizing) = MANAGER.with_borrow_mut(|mgr| {
         if down != mgr.buttons_down {
             mgr.buttons_down = down;
             mgr.burst_until = Some(now + CLICK_BURST);
         }
-        mgr.burst_until.is_some_and(|until| now < until)
+        let minimizing: Vec<(isize, Instant)> = mgr
+            .overlays
+            .iter()
+            .filter_map(|(&target, state)| {
+                state
+                    .visible
+                    .then_some(state.minimizing_at)
+                    .flatten()
+                    .map(|at| (target, at))
+            })
+            .collect();
+        (mgr.burst_until.is_some_and(|until| now < until), minimizing)
     });
-    if run {
+    let mut hid_any = false;
+    for (target, started) in minimizing {
+        let hwnd = HWND(target as *mut _);
+        // SAFETY: Read-only visibility queries.
+        let gone = unsafe {
+            !IsWindow(Some(hwnd)).as_bool()
+                || IsIconic(hwnd).as_bool()
+                || !IsWindowVisible(hwnd).as_bool()
+                || is_cloaked(hwnd)
+        };
+        if should_hide_minimizing(gone, now.saturating_duration_since(started)) {
+            let hide = MANAGER.with_borrow_mut(|mgr| {
+                let state = mgr.overlays.get_mut(&target)?;
+                if !state.visible || state.minimizing_at != Some(started) {
+                    return None;
+                }
+                state.visible = false;
+                state.minimizing_at = None;
+                state.hovered = false;
+                state.pressed = None;
+                state.tracking_leave = false;
+                Some(state.overlay)
+            });
+            if let Some(hwnd_to_hide) = hide {
+                debug_log(&format!(
+                    "hidden after minimize transition {target:#x} (gone={gone})"
+                ));
+                hide_hwnd(hwnd_to_hide);
+                hid_any = true;
+            }
+        }
+    }
+    if run || hid_any {
         restack_all();
     }
+}
+
+fn should_hide_minimizing(window_gone: bool, elapsed: Duration) -> bool {
+    window_gone || elapsed >= MINIMIZE_HIDE_TIMEOUT
+}
+
+fn hold_color_sampling(duration: Duration) -> Instant {
+    let until = Instant::now() + duration;
+    MANAGER.with_borrow_mut(|mgr| {
+        mgr.color_sample_hold_until = Some(match mgr.color_sample_hold_until {
+            Some(existing) => existing.max(until),
+            None => until,
+        });
+    });
+    until
+}
+
+fn sampling_allowed_at(hold_until: Option<Instant>, now: Instant) -> bool {
+    hold_until.is_none_or(|until| now >= until)
+}
+
+fn sampling_allowed() -> bool {
+    let hold_until = MANAGER.with_borrow(|mgr| mgr.color_sample_hold_until);
+    sampling_allowed_at(hold_until, Instant::now())
 }
 
 /// Puts every visible overlay back directly above its window.
@@ -811,9 +880,10 @@ fn quick_check(
     restack_overlay(HWND(target as *mut _), state.overlay);
     if !state.bg_sampled {
         let now = Instant::now();
-        let retry_due = state
-            .last_sample_try
-            .is_none_or(|last| now.duration_since(last) >= UNSAMPLE_RETRY_INTERVAL);
+        let retry_due = sampling_allowed()
+            && state
+                .last_sample_try
+                .is_none_or(|last| now.duration_since(last) >= UNSAMPLE_RETRY_INTERVAL);
         if retry_due {
             state.last_sample_try = Some(now);
             let (sampled, live) = sample_caption_bg(target, state.rect, false);
@@ -823,7 +893,6 @@ fn quick_check(
             state.bg_sampled = next_live;
             if next_live {
                 state.bg_cache[bg_slot(state.active)] = Some(next);
-                remember_class_color(target, state.active, next);
             }
             MANAGER.with_borrow_mut(|mgr| {
                 if let Some(slot) = mgr.overlays.get_mut(&target) {
@@ -860,7 +929,7 @@ fn run_due_resample(target: isize, style: Style) {
     let Some(due) = state.resample_at else {
         return;
     };
-    if Instant::now() < due || !state.visible {
+    if Instant::now() < due || !state.visible || !sampling_allowed() {
         return;
     }
     let (sampled, live) = sample_caption_bg(target, state.rect, false);
@@ -870,7 +939,6 @@ fn run_due_resample(target: isize, style: Style) {
     state.bg_sampled = next_live;
     if next_live {
         state.bg_cache[bg_slot(state.active)] = Some(next);
-        remember_class_color(target, state.active, next);
     }
     MANAGER.with_borrow_mut(|mgr| {
         if let Some(slot) = mgr.overlays.get_mut(&target) {
@@ -994,6 +1062,42 @@ fn follow_virtual_desktop(target: HWND, overlay: HWND) {
     }
 }
 
+/// Called immediately when a top-level window is shown, created, or uncloaked
+/// so its traffic lights cover the native buttons without waiting for the next
+/// watchdog tick.
+pub fn on_window_shown(hwnd: isize) {
+    if hwnd == 0 {
+        return;
+    }
+    let Some(_guard) = enter_sync(true) else {
+        return;
+    };
+    let (enabled, style, foreground, has_overlay) = MANAGER.with_borrow(|mgr| {
+        (
+            mgr.style.enabled,
+            mgr.style,
+            mgr.foreground,
+            mgr.overlays.contains_key(&hwnd),
+        )
+    });
+    if !enabled {
+        return;
+    }
+    if !has_overlay && !has_caption_button_group(HWND(hwnd as *mut _)) {
+        return;
+    }
+    if has_overlay {
+        MANAGER.with_borrow_mut(|mgr| {
+            if let Some(slot) = mgr.overlays.get_mut(&hwnd) {
+                slot.minimizing_at = None;
+            }
+        });
+    }
+    let active = hwnd == foreground || hwnd == tracker::foreground_window();
+    sync_target(hwnd, false, active, style, has_overlay, true);
+    request_fast_watchdog();
+}
+
 /// Called when the foreground window changes so active/inactive tint and
 /// Z-ordering update immediately.
 pub fn on_foreground_changed(foreground: isize) {
@@ -1001,13 +1105,14 @@ pub fn on_foreground_changed(foreground: isize) {
         MANAGER.with_borrow_mut(|mgr| mgr.foreground = foreground);
         return;
     };
-    let (enabled, style, mut targets) = MANAGER.with_borrow_mut(|mgr| {
+    let (enabled, style, mut targets, has_front) = MANAGER.with_borrow_mut(|mgr| {
         mgr.foreground = foreground;
         if !mgr.style.enabled {
-            return (false, mgr.style, Vec::new());
+            return (false, mgr.style, Vec::new(), false);
         }
+        let has_front = mgr.overlays.contains_key(&foreground);
         let targets: Vec<isize> = mgr.overlays.keys().copied().collect();
-        (true, mgr.style, targets)
+        (true, mgr.style, targets, has_front)
     });
     if !enabled {
         return;
@@ -1017,6 +1122,12 @@ pub fn on_foreground_changed(foreground: isize) {
     targets.sort_by_key(|&hwnd| usize::from(hwnd == foreground));
     for target in targets {
         update_target_state(target, target == foreground, style);
+    }
+    // If a brand-new window became foreground before the watchdog discovered it,
+    // create and show its overlay immediately so native buttons don't flash.
+    if !has_front && foreground != 0 && has_caption_button_group(HWND(foreground as *mut _)) {
+        sync_target(foreground, false, true, style, false, true);
+        request_fast_watchdog();
     }
 }
 
@@ -1057,11 +1168,17 @@ fn is_minimized(hwnd: isize) -> bool {
 /// A window was restored from minimized: bring its overlay back now and keep
 /// checking quickly while the restore animation settles.
 pub fn on_minimize_end(hwnd: isize) {
+    let hold_until = hold_color_sampling(COLOR_SAMPLE_COOLDOWN);
     let Some(_guard) = enter_sync(true) else {
         request_fast_watchdog();
         return;
     };
-    let (tracked, style, foreground, has_overlay) = MANAGER.with_borrow(|mgr| {
+    let (tracked, style, foreground, has_overlay) = MANAGER.with_borrow_mut(|mgr| {
+        if let Some(slot) = mgr.overlays.get_mut(&hwnd) {
+            slot.minimizing_at = None;
+            slot.ineligible_syncs = 0;
+            slot.resample_at = Some(hold_until);
+        }
         (
             mgr.style.enabled,
             mgr.style,
@@ -1076,27 +1193,48 @@ pub fn on_minimize_end(hwnd: isize) {
     sync_target(hwnd, false, hwnd == foreground, style, has_overlay, true);
 }
 
-/// Immediately hides the overlay for a window that is about to minimize.
+/// Keeps the overlay covering the native buttons until the minimizing window
+/// actually becomes iconic/hidden/cloaked (or `MINIMIZE_HIDE_TIMEOUT` elapses),
+/// and pauses live colour sampling so a fading light window cannot bleed into
+/// a dark window uncovered underneath.
 pub fn on_minimize_start(hwnd: isize) {
-    let overlay = MANAGER.with_borrow_mut(|mgr| {
+    let hold_until = hold_color_sampling(COLOR_SAMPLE_COOLDOWN);
+    let target_hwnd = HWND(hwnd as *mut _);
+    // SAFETY: Read-only window state queries.
+    let already_gone = unsafe {
+        !IsWindow(Some(target_hwnd)).as_bool()
+            || IsIconic(target_hwnd).as_bool()
+            || !IsWindowVisible(target_hwnd).as_bool()
+            || is_cloaked(target_hwnd)
+    };
+    let overlay_to_hide = MANAGER.with_borrow_mut(|mgr| {
+        for (&other, slot) in mgr.overlays.iter_mut() {
+            if other != hwnd && slot.visible {
+                slot.resample_at = Some(hold_until);
+            }
+        }
         let state = mgr.overlays.get_mut(&hwnd)?;
         if !state.visible {
             return None;
         }
-        debug_log(&format!("hidden by minimize start {hwnd:#x}"));
-        state.visible = false;
-        state.hovered = false;
-        state.pressed = None;
-        state.tracking_leave = false;
-        Some(state.overlay)
+        if already_gone {
+            debug_log(&format!("hidden by minimize start {hwnd:#x} (already gone)"));
+            state.visible = false;
+            state.minimizing_at = None;
+            state.hovered = false;
+            state.pressed = None;
+            state.tracking_leave = false;
+            Some(state.overlay)
+        } else {
+            state.minimizing_at = Some(Instant::now());
+            None
+        }
     });
-    if let Some(overlay) = overlay {
+    if let Some(overlay) = overlay_to_hide {
         hide_hwnd(overlay);
-        // Re-stack remaining visible overlays right away so the window
-        // uncovered underneath keeps its traffic lights on top.
         restack_all();
-        request_fast_watchdog();
     }
+    request_fast_watchdog();
 }
 
 /// Immediately destroys the overlay for a closed window.
@@ -1113,6 +1251,9 @@ pub fn on_window_destroyed(hwnd: isize) {
 
 /// Re-samples the live titlebar color after a window's title or tab changes.
 pub fn on_window_redraw(hwnd: isize) {
+    if !sampling_allowed() {
+        return;
+    }
     let Some(_guard) = enter_sync(false) else {
         return;
     };
@@ -1185,6 +1326,7 @@ pub fn stop() {
         mgr.rejected.clear();
         mgr.desktop_dirty = false;
         mgr.pending_reconcile = false;
+        mgr.color_sample_hold_until = None;
         mgr.overlays.drain().map(|(_, s)| s.overlay).collect()
     });
     for hwnd in hwnds {
@@ -1255,6 +1397,7 @@ fn sync_target(
                     return None;
                 }
                 state.visible = false;
+                state.minimizing_at = None;
                 state.hovered = false;
                 state.pressed = None;
                 state.tracking_leave = false;
@@ -1280,10 +1423,15 @@ fn sync_target(
                 return;
             };
             debug_log(&format!("overlay created for {target:#x}"));
-            let (mut initial_bg, sampled_live) = sample_caption_bg(target, geom.rect, true);
-            if !sampled_live && let Some(known) = class_color(target, active) {
-                initial_bg = known;
-            }
+            let allow_live = sampling_allowed();
+            let (initial_bg, sampled_live) = if allow_live {
+                sample_caption_bg(target, geom.rect, true)
+            } else {
+                (
+                    dwm_caption_color(target).unwrap_or_else(|| fallback_caption_bg(target)),
+                    false,
+                )
+            };
             let created = OverlayState {
                 overlay,
                 target,
@@ -1299,11 +1447,11 @@ fn sync_target(
                 tracking_leave: false,
                 missed_syncs: 0,
                 ineligible_syncs: 0,
-                unsampled_syncs: 0,
+                minimizing_at: None,
                 bg_cache: [None, None],
-                resample_at: None,
+                resample_at: (!sampled_live).then(|| Instant::now() + RESAMPLE_DELAY),
                 last_desktop_check: None,
-                last_sample_try: Some(Instant::now()),
+                last_sample_try: allow_live.then(Instant::now),
                 frame: geom.frame,
             };
             MANAGER.with_borrow_mut(|mgr| {
@@ -1346,7 +1494,8 @@ fn sync_target(
         state.resample_at = Some(Instant::now() + RESAMPLE_DELAY);
     }
 
-    if need_sample {
+    let can_sample = sampling_allowed();
+    if need_sample && can_sample {
         let (sampled_bg, sampled_now) = sample_caption_bg(target, geom.rect, !state.visible);
         // A failed or noisy sample must never overwrite a good live color.
         let (next_bg, sampled_live) =
@@ -1355,10 +1504,16 @@ fn sync_target(
         state.bg_color = next_bg;
         state.bg_sampled = sampled_live;
         state.last_sample_try = Some(Instant::now());
+    } else if need_sample && !state.bg_sampled {
+        // While a minimize/restore animation is fading, use only this window's
+        // own DWM/theme colour — never borrow another window's pixels.
+        let fallback = dwm_caption_color(target).unwrap_or_else(|| fallback_caption_bg(target));
+        color_changed |= fallback != state.bg_color;
+        state.bg_color = fallback;
+        state.resample_at = Some(Instant::now() + COLOR_SAMPLE_COOLDOWN);
     }
     if state.bg_sampled {
         state.bg_cache[bg_slot(active)] = Some(state.bg_color);
-        remember_class_color(target, active, state.bg_color);
     }
 
     // Trust the window, not our flag: if something hid the overlay, a flag
@@ -1373,21 +1528,9 @@ fn sync_target(
     state.scale = geom.scale;
     state.maximized = geom.maximized;
     state.active = active;
+    state.minimizing_at = None;
 
-    // Do not flash a theme-fallback colored block over an active title bar we
-    // could not sample yet: wait a couple of passes for a live sample.
-    // Background/covered windows cannot be sampled right now, so show them
-    // immediately using the class/DWM/theme color and retry when unobstructed.
-    let mut hold_back = false;
-    if state.bg_sampled {
-        state.unsampled_syncs = 0;
-    } else if active && !state.visible && state.unsampled_syncs < MAX_UNSAMPLED_SYNCS {
-        state.unsampled_syncs += 1;
-        hold_back = true;
-        debug_log(&format!(
-            "holding back {target:#x}: no live caption colour yet ({}/{MAX_UNSAMPLED_SYNCS})",
-            state.unsampled_syncs
-        ));
+    if !state.bg_sampled {
         request_fast_watchdog();
     }
 
@@ -1398,17 +1541,14 @@ fn sync_target(
             slot.scale = state.scale;
             slot.maximized = state.maximized;
             slot.active = state.active;
+            slot.minimizing_at = None;
             slot.bg_color = state.bg_color;
             slot.bg_sampled = state.bg_sampled;
             slot.bg_cache = state.bg_cache;
             slot.resample_at = state.resample_at;
-            slot.unsampled_syncs = state.unsampled_syncs;
             slot.last_sample_try = state.last_sample_try;
         }
     });
-    if hold_back {
-        return;
-    }
 
     if need_render {
         render_overlay(&state, style);
@@ -1478,18 +1618,6 @@ fn sync_target(
     }
 }
 
-fn class_color(target: isize, active: bool) -> Option<[u8; 3]> {
-    let class = window_class(HWND(target as *mut _));
-    MANAGER.with_borrow(|mgr| mgr.class_colors.get(&(class, active)).copied())
-}
-
-fn remember_class_color(target: isize, active: bool, color: [u8; 3]) {
-    let class = window_class(HWND(target as *mut _));
-    MANAGER.with_borrow_mut(|mgr| {
-        mgr.class_colors.insert((class, active), color);
-    });
-}
-
 fn update_target_state(target: isize, active: bool, style: Style) {
     let Some(mut state) = MANAGER.with_borrow(|mgr| mgr.overlays.get(&target).copied()) else {
         return;
@@ -1500,6 +1628,7 @@ fn update_target_state(target: isize, active: bool, style: Style) {
     }
     let active_changed = state.active != active;
     let before = state.bg_color;
+    let can_sample = sampling_allowed();
     if active_changed {
         match state.bg_cache[bg_slot(active)] {
             // Known colour for the new state: use it now; the delayed sample
@@ -1508,16 +1637,28 @@ fn update_target_state(target: isize, active: bool, style: Style) {
                 state.bg_color = cached;
                 state.bg_sampled = true;
             }
-            None => {
+            None if can_sample => {
                 let (sampled_bg, sampled_now) = sample_caption_bg(target, state.rect, false);
                 let (next_bg, sampled_live) =
                     resolve_bg(state.bg_color, state.bg_sampled, sampled_bg, sampled_now);
                 state.bg_color = next_bg;
                 state.bg_sampled = sampled_live;
             }
+            None => {
+                state.bg_color =
+                    dwm_caption_color(target).unwrap_or_else(|| fallback_caption_bg(target));
+                state.bg_sampled = false;
+            }
         }
-        state.resample_at = Some(Instant::now() + RESAMPLE_DELAY);
-    } else if !state.bg_sampled {
+        state.resample_at = Some(
+            Instant::now()
+                + if can_sample {
+                    RESAMPLE_DELAY
+                } else {
+                    COLOR_SAMPLE_COOLDOWN
+                },
+        );
+    } else if !state.bg_sampled && can_sample {
         let (sampled_bg, sampled_now) = sample_caption_bg(target, state.rect, false);
         let (next_bg, sampled_live) =
             resolve_bg(state.bg_color, state.bg_sampled, sampled_bg, sampled_now);
@@ -1527,7 +1668,6 @@ fn update_target_state(target: isize, active: bool, style: Style) {
     state.active = active;
     if state.bg_sampled {
         state.bg_cache[bg_slot(active)] = Some(state.bg_color);
-        remember_class_color(target, active, state.bg_color);
     }
     let color_changed = state.bg_color != before;
     MANAGER.with_borrow_mut(|mgr| {
@@ -2150,6 +2290,13 @@ fn is_point_on_target(target: isize, x: i32, y: i32) -> bool {
     }
 }
 
+fn is_strip_on_target(target: isize, left: i32, right: i32, y: i32) -> bool {
+    let mid = left + (right - left) / 2;
+    is_point_on_target(target, left, y)
+        && is_point_on_target(target, mid, y)
+        && is_point_on_target(target, right, y)
+}
+
 /// Samples the target window's actual caption background color.
 /// Returns `(rgb, sampled_live)` where `sampled_live` is `false` only when
 /// we had to fall back to OS/DWM hints (so callers know to retry later).
@@ -2163,14 +2310,15 @@ fn sample_caption_bg(target: isize, rect: RECT, allow_inside: bool) -> ([u8; 3],
     //    exact background behind the buttons.
     if allow_inside {
         let width = (rect.right - rect.left - 8).max(16);
-        let probe_x = rect.left + (rect.right - rect.left) / 2;
-        if is_point_on_target(target, probe_x, y_mid)
-            && let Some(color) = sample::row_color(rect.left + 4, y_mid, width)
+        let strip_l = rect.left + 4;
+        let strip_r = strip_l + width - 1;
+        if is_strip_on_target(target, strip_l, strip_r, y_mid)
+            && let Some(color) = sample::row_color(strip_l, y_mid, width)
         {
             return (color, true);
         }
-        if is_point_on_target(target, probe_x, y_top)
-            && let Some(color) = sample::row_color(rect.left + 4, y_top, width)
+        if is_strip_on_target(target, strip_l, strip_r, y_top)
+            && let Some(color) = sample::row_color(strip_l, y_top, width)
         {
             return (color, true);
         }
@@ -2183,10 +2331,9 @@ fn sample_caption_bg(target: isize, rect: RECT, allow_inside: bool) -> ([u8; 3],
     let left_end = rect.left - 4;
     if left_end > left_start + 16 {
         let sample_w = left_end - left_start;
-        let probe_x = left_start + sample_w / 2;
-        if is_point_on_target(target, probe_x, y_top) {
+        if is_strip_on_target(target, left_start, left_end - 1, y_top) {
             let top_color = sample::row_color(left_start, y_top, sample_w);
-            let mid_color = is_point_on_target(target, probe_x, y_mid)
+            let mid_color = is_strip_on_target(target, left_start, left_end - 1, y_mid)
                 .then(|| sample::row_color(left_start, y_mid, sample_w))
                 .flatten();
             match (top_color, mid_color) {
@@ -2965,5 +3112,20 @@ mod tests {
             mgr.by_overlay.remove(&(fake.0 as isize));
         });
         assert!(!is_our_overlay(fake));
+    }
+
+    #[test]
+    fn color_sample_hold_blocks_until_expiry() {
+        let now = Instant::now();
+        assert!(sampling_allowed_at(None, now));
+        assert!(!sampling_allowed_at(Some(now + Duration::from_millis(50)), now));
+        assert!(sampling_allowed_at(Some(now), now));
+    }
+
+    #[test]
+    fn minimize_hide_waits_for_window_gone_or_timeout() {
+        assert!(!should_hide_minimizing(false, Duration::from_millis(40)));
+        assert!(should_hide_minimizing(true, Duration::from_millis(0)));
+        assert!(should_hide_minimizing(false, MINIMIZE_HIDE_TIMEOUT));
     }
 }

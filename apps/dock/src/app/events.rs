@@ -154,6 +154,9 @@ pub(super) unsafe extern "system" fn on_win_event(
         || event == EVENT_OBJECT_NAMECHANGE
     {
         if child == 0 {
+            if event == EVENT_OBJECT_SHOW {
+                crate::window_traffic_lights::on_window_shown(hwnd.0 as isize);
+            }
             launcher::follow_hidden_icons(hwnd);
             launcher::follow_panel(hwnd);
             launcher::handle_hidden_icons_tooltip(hwnd);
@@ -180,6 +183,9 @@ pub(super) unsafe extern "system" fn on_win_event(
     } else if event == EVENT_OBJECT_CLOAKED || event == EVENT_OBJECT_UNCLOAKED {
         if child == 0 {
             crate::window_traffic_lights::on_desktop_visibility_changed();
+            if event == EVENT_OBJECT_UNCLOAKED {
+                crate::window_traffic_lights::on_window_shown(hwnd.0 as isize);
+            }
         }
         if child == 0 && launcher::is_start_window(hwnd) {
             let shown = event == EVENT_OBJECT_UNCLOAKED;
@@ -1308,6 +1314,7 @@ pub(super) unsafe extern "system" fn wndproc(
                 if code == HSHELL_FLASH {
                     with_app("aviso de atención", |app| app.on_attention(l.0));
                 } else if code == HSHELL_WINDOWCREATED {
+                    crate::window_traffic_lights::on_window_shown(l.0);
                     with_app("ventana creada", |app| {
                         app.note_window_created(l.0);
                         Ok(())
