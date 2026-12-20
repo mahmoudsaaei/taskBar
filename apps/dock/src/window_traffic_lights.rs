@@ -385,10 +385,17 @@ fn reconcile(tracked: &[(isize, bool)]) {
         for (&target, state) in mgr.overlays.iter_mut() {
             if !is_live_window(target) {
                 dead.push(target);
-            } else if present.contains(&target) || is_minimized(target) {
+            } else if present.contains(&target)
+                || is_minimized(target)
+                || is_eligible_target(target, true)
+            {
                 // A minimized window keeps its (hidden) overlay: destroying it
                 // lost the sampled colours, and the lights came back late and
                 // sometimes in a fallback colour when the window was restored.
+                // The same goes for a live window the enumeration happens to
+                // skip (Chromium frames): the dock lists it, the watchdog's
+                // scan does not, and the overlay was destroyed and rebuilt
+                // every couple of seconds.
                 state.missed_syncs = 0;
             } else {
                 // Not listed this pass: give it a short grace period instead of
@@ -433,6 +440,20 @@ fn reconcile(tracked: &[(isize, bool)]) {
     }
     for hwnd in discovered {
         if seen.insert(hwnd) {
+            visit_window(hwnd, false, front, style, false, from_dock);
+        }
+    }
+    // Overlays whose window the scan did not list still need their cheap
+    // per-tick checks (position, stacking, colour).
+    let extra: Vec<isize> = MANAGER.with_borrow(|mgr| {
+        mgr.overlays
+            .keys()
+            .copied()
+            .filter(|hwnd| !seen.contains(hwnd))
+            .collect()
+    });
+    for hwnd in extra {
+        if is_live_window(hwnd) && !is_minimized(hwnd) {
             visit_window(hwnd, false, front, style, false, from_dock);
         }
     }
@@ -1529,7 +1550,7 @@ fn fallback_buttons_rect(
     let right = visible.right - right_pad;
     let left = (right - width).max(visible.left);
     let top = visible.top + top_pad;
-    let height = detect_caption_height(
+    let detected = detect_caption_height(
         target,
         left,
         right,
@@ -1539,6 +1560,28 @@ fn fallback_buttons_rect(
         fallback_h,
         prev_height,
     );
+    // For apps whose title-bar height is known, the colour scan may only
+    // refine it slightly. Tabs, icons and gradients next to the buttons made
+    // it jump between 39, 51 and 60 px for one Chrome window, so the overlay
+    // kept changing size and sometimes left the native glyphs showing.
+    let known = matches!(
+        class,
+        "CabinetWClass"
+            | "Chrome_WidgetWin_1"
+            | "MozillaWindowClass"
+            | "CASCADIA_HOSTING_WINDOW_CLASS"
+            | "ApplicationFrameWindow"
+    );
+    let height = if known {
+        let slack = (fallback_h as f32 * 0.12).round() as i32;
+        if (detected - fallback_h).abs() <= slack {
+            detected
+        } else {
+            fallback_h
+        }
+    } else {
+        detected
+    };
     RECT {
         left,
         top,
