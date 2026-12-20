@@ -50,7 +50,8 @@ use windows::{
             HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI},
             Shell::{IVirtualDesktopManager, VirtualDesktopManager},
             Input::KeyboardAndMouse::{
-                GetCapture, ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
+                GetAsyncKeyState, GetCapture, ReleaseCapture, SetCapture, TME_LEAVE,
+                TRACKMOUSEEVENT, TrackMouseEvent, VK_LBUTTON, VK_RBUTTON,
             },
             WindowsAndMessaging::{
                 CreateWindowExW, DefWindowProcW, DestroyWindow, EnumWindows, GA_ROOT, GW_HWNDPREV, GWL_EXSTYLE,
@@ -114,6 +115,13 @@ const WATCHDOG_MS: u32 = 500;
 /// overlay waits for its first colour sample, so the lights come back at once
 /// instead of up to a second and a half later.
 const FAST_WATCHDOG_MS: u32 = 100;
+/// How often the mouse buttons are polled (a trivial key-state read).
+const CLICK_POLL_MS: u32 = 20;
+/// After a button goes down or up, the overlays are restacked on every poll
+/// for this long. Clicking a window raises it, which put it above its own
+/// overlay (the overlay sits just above it) until the next watchdog pass: the
+/// lights vanished at the first click and came back by themselves.
+const CLICK_BURST: Duration = Duration::from_millis(600);
 /// How long the faster cadence lasts after it was asked for.
 const FAST_WINDOW: Duration = Duration::from_millis(2500);
 /// A window that gets a new active/inactive state is sampled again this long
@@ -231,6 +239,10 @@ struct Manager {
     timer: usize,
     /// Current period of that timer, in milliseconds.
     watchdog_ms: u32,
+    /// Thread timer that polls the mouse buttons; zero when not running.
+    click_timer: usize,
+    buttons_down: bool,
+    burst_until: Option<Instant>,
     /// Until when the watchdog runs at `FAST_WATCHDOG_MS`.
     fast_until: Option<Instant>,
     /// Windows the watchdog found but could not give an overlay, and when.
@@ -307,6 +319,57 @@ fn start_watchdog() {
             mgr.watchdog_ms = WATCHDOG_MS;
         });
     }
+    // SAFETY: A second thread timer on the UI thread, for the click restack.
+    let click = unsafe { SetTimer(None, 0, CLICK_POLL_MS, Some(click_proc)) };
+    if click != 0 {
+        MANAGER.with_borrow_mut(|mgr| mgr.click_timer = click);
+    }
+}
+
+unsafe extern "system" fn click_proc(_: HWND, _: u32, _: usize, _: u32) {
+    // SAFETY: Read-only key-state queries.
+    let down = unsafe {
+        (GetAsyncKeyState(i32::from(VK_LBUTTON.0)) as u16 & 0x8000) != 0
+            || (GetAsyncKeyState(i32::from(VK_RBUTTON.0)) as u16 & 0x8000) != 0
+    };
+    let now = Instant::now();
+    let run = MANAGER.with_borrow_mut(|mgr| {
+        if down != mgr.buttons_down {
+            mgr.buttons_down = down;
+            mgr.burst_until = Some(now + CLICK_BURST);
+        }
+        mgr.burst_until.is_some_and(|until| now < until)
+    });
+    if run {
+        restack_all();
+    }
+}
+
+/// Puts every visible overlay back directly above its window.
+fn restack_all() {
+    let list: Vec<(isize, HWND)> = MANAGER.with_borrow(|mgr| {
+        mgr.overlays
+            .iter()
+            .filter(|(_, state)| state.visible)
+            .map(|(&target, state)| (target, state.overlay))
+            .collect()
+    });
+    for (target, overlay) in list {
+        if let Some(above) = insert_after_for_target(HWND(target as *mut _), overlay) {
+            // SAFETY: `overlay` is owned by this UI thread.
+            unsafe {
+                let _ = SetWindowPos(
+                    overlay,
+                    Some(above),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+                );
+            }
+        }
+    }
 }
 
 /// Changes the watchdog's period in place (a thread timer with the same id is
@@ -344,6 +407,17 @@ fn relax_watchdog_if_due() {
 }
 
 fn stop_watchdog() {
+    let click = MANAGER.with_borrow_mut(|mgr| {
+        mgr.buttons_down = false;
+        mgr.burst_until = None;
+        std::mem::take(&mut mgr.click_timer)
+    });
+    if click != 0 {
+        // SAFETY: Kills the thread timer started by `start_watchdog`.
+        unsafe {
+            let _ = KillTimer(None, click);
+        }
+    }
     let id = MANAGER.with_borrow_mut(|mgr| {
         mgr.watchdog_ms = 0;
         mgr.fast_until = None;
@@ -1573,7 +1647,7 @@ fn fallback_buttons_rect(
             | "ApplicationFrameWindow"
     );
     let height = if known {
-        let slack = (fallback_h as f32 * 0.12).round() as i32;
+        let slack = (fallback_h as f32 * 0.06).round() as i32;
         if (detected - fallback_h).abs() <= slack {
             detected
         } else {
