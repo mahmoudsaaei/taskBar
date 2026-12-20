@@ -81,6 +81,7 @@ pub(super) unsafe extern "system" fn on_win_event(
         return;
     }
     if event == EVENT_SYSTEM_MINIMIZESTART {
+        crate::window_traffic_lights::on_minimize_start(hwnd.0 as isize);
         with_app("minimizar", |app| app.on_minimize_start(hwnd.0 as isize));
     } else if event == EVENT_SYSTEM_MINIMIZEEND {
         // Restored from outside the dock (Alt+Tab, the app itself): no shell
@@ -108,6 +109,7 @@ pub(super) unsafe extern "system" fn on_win_event(
         }
     } else if event == EVENT_OBJECT_LOCATIONCHANGE {
         if child == 0 {
+            crate::window_traffic_lights::on_location_change(hwnd.0 as isize);
             launcher::follow_hidden_icons(hwnd);
             launcher::follow_panel(hwnd);
             launcher::handle_hidden_icons_tooltip(hwnd);
@@ -149,6 +151,7 @@ pub(super) unsafe extern "system" fn on_win_event(
             launcher::handle_hidden_icons_tooltip(hwnd);
         }
     } else if event == EVENT_SYSTEM_MOVESIZEEND {
+        crate::window_traffic_lights::on_location_change(hwnd.0 as isize);
         if app_busy() {
             super::display_apps::defer_display_app(hwnd.0 as isize);
         } else {
@@ -940,6 +943,7 @@ pub(super) unsafe extern "system" fn wndproc(
             queue_backdrop_refresh(main_window());
         }
         WM_DWMCOLORIZATIONCOLORCHANGED | WM_THEMECHANGED => {
+            crate::window_traffic_lights::on_theme_changed();
             BACKDROP_HOST_REBUILD.store(true, Ordering::Relaxed);
             queue_backdrop_refresh(main_window());
             if hwnd == main_window() {
@@ -966,6 +970,7 @@ pub(super) unsafe extern "system" fn wndproc(
             // instead of waiting for a frame that may never come.
             with_app("brillo del dock", |app| app.sync_dock_shimmer());
             if matches!(msg, WM_DISPLAYCHANGE | WM_DPICHANGED) {
+                crate::window_traffic_lights::on_theme_changed();
                 DISPLAYS_CHANGED.store(true, Ordering::Relaxed);
                 with_app("pantalla de la mascota", |app| {
                     app.stop_mascot();
@@ -1292,6 +1297,7 @@ pub(super) unsafe extern "system" fn wndproc(
                         Ok(())
                     });
                 } else if code == HSHELL_WINDOWDESTROYED {
+                    crate::window_traffic_lights::on_window_destroyed(l.0);
                     with_app("ventana cerrada", |app| {
                         app.note_window_destroyed(l.0);
                         app.forget_attention(l.0)

@@ -928,6 +928,7 @@ impl App {
         let attention_changed = self.read_windows();
         let displays_changed = self.sync_display_apps();
         self.sync_preview()?;
+        crate::window_traffic_lights::sync(&self.windows);
         let windows = &self.windows;
         self.last_rects
             .retain(|hwnd, _| windows.iter().any(|window| window.hwnd == *hwnd));
@@ -1072,6 +1073,7 @@ impl App {
         // most recently used window rather than a stale group leader.
         let attention_changed = self.read_windows();
         self.calm_window(foreground);
+        crate::window_traffic_lights::on_foreground_changed(foreground);
         #[cfg(feature = "recover-browser-z-order")]
         tracker::recover_browser_z_order(&self.windows, foreground);
         self.follow_focus();

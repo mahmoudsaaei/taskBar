@@ -46,6 +46,7 @@ use muelle_shell::tiles;
 mod tray;
 mod usage;
 mod weather;
+mod window_traffic_lights;
 
 use std::env;
 

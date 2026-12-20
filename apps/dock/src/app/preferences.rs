@@ -26,8 +26,8 @@ pub(super) fn explorer_id() -> String {
     ))
 }
 
-/// Gives the window-preview cards opened from now on the look the settings ask
-/// for: traffic lights, their size and spacing, and the glass finish.
+/// Gives the window-preview cards and system window overlays the look the
+/// settings ask for: traffic lights, their size and spacing, and the glass finish.
 pub(super) fn apply_preview_style(config: &Config) {
     crate::multi_window_view::set_style(crate::multi_window_view::PreviewStyle {
         traffic_lights: config.window_traffic_lights,
@@ -36,6 +36,11 @@ pub(super) fn apply_preview_style(config: &Config) {
         glass: config.window_preview_glass,
         glass_strength: config.window_preview_glass_strength.min(100),
     });
+    crate::window_traffic_lights::set_style(
+        config.window_traffic_lights,
+        config.traffic_light_size,
+        config.traffic_light_spacing,
+    );
 }
 
 /// Saved settings or, on first launch, the defaults with the apps pinned to
@@ -201,6 +206,7 @@ impl App {
             return Ok(());
         }
         apply_preview_style(&config);
+        crate::window_traffic_lights::sync(&self.windows);
         if config.weather_temperature_unit != self.config.weather_temperature_unit
             || config.weather_style != self.config.weather_style
         {

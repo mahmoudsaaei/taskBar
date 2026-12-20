@@ -542,6 +542,8 @@ pub fn run() -> Result<()> {
     muelle_shell::screen::release_capture_cache();
     // The taskbar's overlay calls go back to Explorer.
     crate::overlays::stop();
+    // Remove per-window macOS traffic light overlays.
+    crate::window_traffic_lights::stop();
     // SAFETY: The drop target was registered on this window in this thread.
     unsafe {
         let _ = RevokeDragDrop(HWND(DROP_WINDOW.load(Ordering::Relaxed) as *mut _));
