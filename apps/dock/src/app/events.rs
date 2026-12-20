@@ -172,6 +172,9 @@ pub(super) unsafe extern "system" fn on_win_event(
         // SAFETY: A timer on our own window.
         unsafe { SetTimer(Some(main_window()), FULLSCREEN_TIMER, SYNC_DELAY_MS, None) };
     } else if event == EVENT_OBJECT_CLOAKED || event == EVENT_OBJECT_UNCLOAKED {
+        if child == 0 {
+            crate::window_traffic_lights::on_desktop_visibility_changed();
+        }
         if child == 0 && launcher::is_start_window(hwnd) {
             let shown = event == EVENT_OBJECT_UNCLOAKED;
             if !shown {

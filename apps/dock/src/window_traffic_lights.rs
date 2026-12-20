@@ -56,7 +56,8 @@ use windows::{
             WindowsAndMessaging::{
                 CreateWindowExW, DefWindowProcW, DestroyWindow, EnumWindows, GA_ROOT, GW_HWNDPREV, GWL_EXSTYLE,
                 GWL_STYLE, GetAncestor, GetClassNameW, GetClientRect, GetCursorPos, GetWindow,
-                GetWindowLongW, GetWindowRect, GetWindowThreadProcessId, HWND_TOP, HWND_TOPMOST,
+                GetWindowLongW, GetWindowRect, GetWindowThreadProcessId, HWND_NOTOPMOST, HWND_TOP,
+                HWND_TOPMOST,
                 IDC_ARROW, IsIconic, IsWindow, IsWindowVisible, IsZoomed, KillTimer, LoadCursorW,
                 MA_NOACTIVATE, RegisterClassW, SMTO_ABORTIFHUNG, SMTO_BLOCK, SWP_HIDEWINDOW,
                 SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
@@ -128,6 +129,12 @@ const FAST_WINDOW: Duration = Duration::from_millis(2500);
 /// afterwards, once DWM has finished fading its title bar between the two
 /// colours. Sampling at the instant of the change read the old colour.
 const RESAMPLE_DELAY: Duration = Duration::from_millis(280);
+/// How often we re-verify virtual desktop membership when no cloak/uncloak
+/// event has arrived (keeps COM STA message pumping off the hot path).
+const DESKTOP_CHECK_INTERVAL: Duration = Duration::from_secs(3);
+/// Minimum interval between live caption-color retries for a visible overlay
+/// that is still using a fallback or class-borrowed color.
+const UNSAMPLE_RETRY_INTERVAL: Duration = Duration::from_millis(500);
 /// A window the watchdog found but could not give an overlay is not looked at
 /// again for this long.
 const REJECT_TTL: Duration = Duration::from_secs(1);
@@ -210,6 +217,10 @@ struct OverlayState {
     bg_cache: [Option<[u8; 3]>; 2],
     /// When to take the verifying caption sample after a state change.
     resample_at: Option<Instant>,
+    /// When the overlay's virtual desktop was last verified against `target`.
+    last_desktop_check: Option<Instant>,
+    /// When we last tried to grab a live caption sample while unsampled.
+    last_sample_try: Option<Instant>,
     /// The window's visible frame at the last measurement: when it has not
     /// moved, the watchdog skips measuring again.
     frame: RECT,
@@ -254,6 +265,55 @@ struct Manager {
     /// Shell service that says which virtual desktop a window lives on.
     desktops: Option<IVirtualDesktopManager>,
     desktops_failed: bool,
+    /// Set on cloak/uncloak events so virtual desktop membership is re-checked
+    /// on the next pass without calling COM on every tick.
+    desktop_dirty: bool,
+    /// Re-entrancy guard: COM (`IVirtualDesktopManager`) and
+    /// `SendMessageTimeoutW` can pump Win32 timers/events on this UI thread
+    /// while a sync pass is mid-flight.
+    busy: bool,
+    /// Set when an event arrived while `busy` was true so the outer pass
+    /// schedules a single follow-up reconciliation.
+    pending_reconcile: bool,
+}
+
+/// RAII guard for `Manager::busy`, guaranteeing release even on early return
+/// or panic.
+struct SyncGuard;
+
+impl Drop for SyncGuard {
+    fn drop(&mut self) {
+        let need_followup = MANAGER.with_borrow_mut(|mgr| {
+            mgr.busy = false;
+            std::mem::take(&mut mgr.pending_reconcile) && mgr.style.enabled
+        });
+        if need_followup {
+            request_fast_watchdog();
+        }
+    }
+}
+
+fn enter_sync(mark_pending: bool) -> Option<SyncGuard> {
+    MANAGER.with_borrow_mut(|mgr| {
+        if mgr.busy {
+            if mark_pending {
+                mgr.pending_reconcile = true;
+            }
+            return None;
+        }
+        mgr.busy = true;
+        Some(SyncGuard)
+    })
+}
+
+/// Notifies the traffic-light manager that windows were cloaked or uncloaked
+/// (e.g. virtual desktop switch) so virtual desktop membership is re-checked.
+pub fn on_desktop_visibility_changed() {
+    MANAGER.with_borrow_mut(|mgr| {
+        if mgr.style.enabled {
+            mgr.desktop_dirty = true;
+        }
+    });
 }
 
 thread_local! {
@@ -351,6 +411,9 @@ unsafe extern "system" fn click_proc(_: HWND, _: u32, _: usize, _: u32) {
 
 /// Puts every visible overlay back directly above its window.
 fn restack_all() {
+    let Some(_guard) = enter_sync(false) else {
+        return;
+    };
     let list: Vec<(isize, HWND)> = MANAGER.with_borrow(|mgr| {
         mgr.overlays
             .iter()
@@ -359,19 +422,23 @@ fn restack_all() {
             .collect()
     });
     for (target, overlay) in list {
-        if let Some(above) = insert_after_for_target(HWND(target as *mut _), overlay) {
-            // SAFETY: `overlay` is owned by this UI thread.
-            unsafe {
-                let _ = SetWindowPos(
-                    overlay,
-                    Some(above),
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
-                );
-            }
+        restack_overlay(HWND(target as *mut _), overlay);
+    }
+}
+
+fn restack_overlay(target: HWND, overlay: HWND) {
+    if let Some(above) = insert_after_for_target(target, overlay) {
+        // SAFETY: `overlay` is owned by this UI thread.
+        unsafe {
+            let _ = SetWindowPos(
+                overlay,
+                Some(above),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+            );
         }
     }
 }
@@ -444,7 +511,13 @@ unsafe extern "system" fn watchdog_proc(_: HWND, _: u32, _: usize, _: u32) {
 /// other top-level window that has the standard caption buttons, so dialogs,
 /// untitled windows and apps the dock cannot identify get them too.
 fn reconcile(tracked: &[(isize, bool)]) {
-    let (enabled, style) = MANAGER.with_borrow(|mgr| (mgr.style.enabled, mgr.style));
+    let Some(_guard) = enter_sync(true) else {
+        return;
+    };
+    let (enabled, style, check_desktops) = MANAGER.with_borrow_mut(|mgr| {
+        let check = std::mem::take(&mut mgr.desktop_dirty);
+        (mgr.style.enabled, mgr.style, check)
+    });
     if !enabled {
         stop();
         return;
@@ -515,11 +588,11 @@ fn reconcile(tracked: &[(isize, bool)]) {
     let mut seen: HashSet<isize> = HashSet::new();
     for &(hwnd, minimized) in tracked {
         seen.insert(hwnd);
-        visit_window(hwnd, minimized, front, style, true, from_dock);
+        visit_window(hwnd, minimized, front, style, true, from_dock, check_desktops);
     }
     for hwnd in discovered {
         if seen.insert(hwnd) {
-            visit_window(hwnd, false, front, style, false, from_dock);
+            visit_window(hwnd, false, front, style, false, from_dock, check_desktops);
         }
     }
     // Overlays whose window the scan did not list still need their cheap
@@ -533,7 +606,7 @@ fn reconcile(tracked: &[(isize, bool)]) {
     });
     for hwnd in extra {
         if is_live_window(hwnd) && !is_minimized(hwnd) {
-            visit_window(hwnd, false, front, style, false, from_dock);
+            visit_window(hwnd, false, front, style, false, from_dock, check_desktops);
         }
     }
 }
@@ -551,6 +624,7 @@ fn visit_window(
     style: Style,
     listed: bool,
     from_dock: bool,
+    check_desktops: bool,
 ) {
     let (has_overlay, recently_rejected) = MANAGER.with_borrow(|mgr| {
         (
@@ -566,10 +640,10 @@ fn visit_window(
     let active = hwnd == front;
     // The dock's list changes when something happened: measure in full then.
     // The watchdog only re-measures a window that actually moved or resized.
-    if has_overlay && !from_dock && quick_check(hwnd, minimized, active, style) {
+    if has_overlay && !from_dock && quick_check(hwnd, minimized, active, style, check_desktops) {
         return;
     }
-    sync_target(hwnd, minimized, active, style, has_overlay);
+    sync_target(hwnd, minimized, active, style, has_overlay, check_desktops);
     if !has_overlay && !listed {
         let created = MANAGER.with_borrow(|mgr| mgr.overlays.contains_key(&hwnd));
         if !created {
@@ -582,16 +656,21 @@ fn visit_window(
 
 /// The cheap per-tick checks for an overlay that is showing and whose window
 /// has not moved. Returns `false` when a full `sync_target` is needed instead.
-fn quick_check(target: isize, minimized: bool, active: bool, style: Style) -> bool {
+fn quick_check(
+    target: isize,
+    minimized: bool,
+    active: bool,
+    style: Style,
+    check_desktops: bool,
+) -> bool {
     if minimized {
         return false;
     }
-    let Some(state) = MANAGER.with_borrow(|mgr| mgr.overlays.get(&target).copied()) else {
+    let Some(mut state) = MANAGER.with_borrow(|mgr| mgr.overlays.get(&target).copied()) else {
         return false;
     };
-    if !state.visible || state.active != active || !state.bg_sampled {
-        // Not showing, changed state, or still on a borrowed colour: the full
-        // path (which also retries the colour sample) is needed.
+    if !state.visible || state.active != active {
+        // Not showing or active state changed: the full path is needed.
         return false;
     }
     let Some(frame) = tracker::visible_rect(target) else {
@@ -605,19 +684,35 @@ fn quick_check(target: isize, minimized: bool, active: bool, style: Style) -> bo
         // Something hid it behind our back: the full path shows it again.
         return false;
     }
-    follow_virtual_desktop(HWND(target as *mut _), state.overlay);
-    if let Some(above) = insert_after_for_target(HWND(target as *mut _), state.overlay) {
-        // SAFETY: `state.overlay` is owned by this UI thread.
-        unsafe {
-            let _ = SetWindowPos(
-                state.overlay,
-                Some(above),
-                0,
-                0,
-                0,
-                0,
-                SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
-            );
+    follow_virtual_desktop_if_due(target, state.overlay, check_desktops);
+    restack_overlay(HWND(target as *mut _), state.overlay);
+    if !state.bg_sampled {
+        let now = Instant::now();
+        let retry_due = state
+            .last_sample_try
+            .is_none_or(|last| now.duration_since(last) >= UNSAMPLE_RETRY_INTERVAL);
+        if retry_due {
+            state.last_sample_try = Some(now);
+            let (sampled, live) = sample_caption_bg(target, state.rect, false);
+            let (next, next_live) = resolve_bg(state.bg_color, state.bg_sampled, sampled, live);
+            let changed = next != state.bg_color;
+            state.bg_color = next;
+            state.bg_sampled = next_live;
+            if next_live {
+                state.bg_cache[bg_slot(state.active)] = Some(next);
+                remember_class_color(target, state.active, next);
+            }
+            MANAGER.with_borrow_mut(|mgr| {
+                if let Some(slot) = mgr.overlays.get_mut(&target) {
+                    slot.bg_color = state.bg_color;
+                    slot.bg_sampled = state.bg_sampled;
+                    slot.bg_cache = state.bg_cache;
+                    slot.last_sample_try = state.last_sample_try;
+                }
+            });
+            if changed {
+                render_overlay(&state, style);
+            }
         }
     }
     run_due_resample(target, style);
@@ -652,6 +747,7 @@ fn run_due_resample(target: isize, style: Style) {
     state.bg_sampled = next_live;
     if next_live {
         state.bg_cache[bg_slot(state.active)] = Some(next);
+        remember_class_color(target, state.active, next);
     }
     MANAGER.with_borrow_mut(|mgr| {
         if let Some(slot) = mgr.overlays.get_mut(&target) {
@@ -705,6 +801,29 @@ fn has_caption_button_group(hwnd: HWND) -> bool {
     }
 }
 
+/// Runs `follow_virtual_desktop` only when forced (new/restored overlay,
+/// cloak/uncloak event) or after `DESKTOP_CHECK_INTERVAL`, avoiding hot-path
+/// COM STA message pumping inside `sync_target` and `quick_check`.
+fn follow_virtual_desktop_if_due(target: isize, overlay: HWND, force: bool) {
+    let now = Instant::now();
+    let due = force
+        || MANAGER.with_borrow(|mgr| {
+            mgr.overlays
+                .get(&target)
+                .and_then(|s| s.last_desktop_check)
+                .is_none_or(|last| now.duration_since(last) >= DESKTOP_CHECK_INTERVAL)
+        });
+    if !due {
+        return;
+    }
+    MANAGER.with_borrow_mut(|mgr| {
+        if let Some(slot) = mgr.overlays.get_mut(&target) {
+            slot.last_desktop_check = Some(now);
+        }
+    });
+    follow_virtual_desktop(HWND(target as *mut _), overlay);
+}
+
 /// Moves the overlay to the virtual desktop its window is on. An overlay is
 /// created on whichever desktop was current, so without this it stayed
 /// behind when its window was moved to, or shown on, another desktop: the
@@ -755,6 +874,10 @@ fn follow_virtual_desktop(target: HWND, overlay: HWND) {
 /// Called when the foreground window changes so active/inactive tint and
 /// Z-ordering update immediately.
 pub fn on_foreground_changed(foreground: isize) {
+    let Some(_guard) = enter_sync(true) else {
+        MANAGER.with_borrow_mut(|mgr| mgr.foreground = foreground);
+        return;
+    };
     let (enabled, style, mut targets) = MANAGER.with_borrow_mut(|mgr| {
         mgr.foreground = foreground;
         if !mgr.style.enabled {
@@ -776,17 +899,31 @@ pub fn on_foreground_changed(foreground: isize) {
 
 /// Fast path for `EVENT_OBJECT_LOCATIONCHANGE` and `EVENT_SYSTEM_MOVESIZEEND`.
 pub fn on_location_change(hwnd: isize) {
-    let (tracked, style, foreground) = MANAGER.with_borrow(|mgr| {
-        (
-            mgr.style.enabled && mgr.overlays.contains_key(&hwnd),
-            mgr.style,
-            mgr.foreground,
-        )
+    let Some(_guard) = enter_sync(true) else {
+        return;
+    };
+    let entry = MANAGER.with_borrow(|mgr| {
+        if !mgr.style.enabled {
+            return None;
+        }
+        let state = *mgr.overlays.get(&hwnd)?;
+        Some((state, mgr.style, mgr.foreground))
     });
-    if !tracked {
+    let Some((state, style, foreground)) = entry else {
+        return;
+    };
+    let active = hwnd == foreground;
+    // Many `EVENT_OBJECT_LOCATIONCHANGE` notifications fire without the frame
+    // moving (tabs, animations, focus). Only re-measure when the frame moved.
+    if state.visible
+        && state.active == active
+        && unsafe { IsWindowVisible(state.overlay).as_bool() }
+        && tracker::visible_rect(hwnd).is_some_and(|frame| same_rect(frame, state.frame))
+    {
+        restack_overlay(HWND(hwnd as *mut _), state.overlay);
         return;
     }
-    sync_target(hwnd, false, hwnd == foreground, style, true);
+    sync_target(hwnd, false, active, style, true, false);
 }
 
 fn is_minimized(hwnd: isize) -> bool {
@@ -797,6 +934,10 @@ fn is_minimized(hwnd: isize) -> bool {
 /// A window was restored from minimized: bring its overlay back now and keep
 /// checking quickly while the restore animation settles.
 pub fn on_minimize_end(hwnd: isize) {
+    let Some(_guard) = enter_sync(true) else {
+        request_fast_watchdog();
+        return;
+    };
     let (tracked, style, foreground) = MANAGER.with_borrow(|mgr| {
         (
             mgr.style.enabled,
@@ -808,7 +949,7 @@ pub fn on_minimize_end(hwnd: isize) {
         return;
     }
     request_fast_watchdog();
-    sync_target(hwnd, false, hwnd == foreground, style, false);
+    sync_target(hwnd, false, hwnd == foreground, style, false, true);
 }
 
 /// Immediately hides the overlay for a window that is about to minimize.
@@ -844,6 +985,9 @@ pub fn on_window_destroyed(hwnd: isize) {
 
 /// Re-samples the live titlebar color after a window's title or tab changes.
 pub fn on_window_redraw(hwnd: isize) {
+    let Some(_guard) = enter_sync(false) else {
+        return;
+    };
     let entry = MANAGER.with_borrow(|mgr| {
         if !mgr.style.enabled {
             return None;
@@ -888,6 +1032,7 @@ pub fn on_theme_changed() {
             state.bg_sampled = false;
             state.bg_cache = [None, None];
             state.resample_at = None;
+            state.last_sample_try = None;
         }
         let targets: Vec<isize> = mgr.overlays.keys().copied().collect();
         (true, mgr.style, targets)
@@ -896,8 +1041,11 @@ pub fn on_theme_changed() {
         return;
     }
     let foreground = MANAGER.with_borrow(|mgr| mgr.foreground);
+    let Some(_guard) = enter_sync(true) else {
+        return;
+    };
     for target in targets {
-        sync_target(target, false, target == foreground, style, false);
+        sync_target(target, false, target == foreground, style, false, false);
     }
 }
 
@@ -907,6 +1055,8 @@ pub fn stop() {
     let hwnds: Vec<HWND> = MANAGER.with_borrow_mut(|mgr| {
         mgr.by_overlay.clear();
         mgr.rejected.clear();
+        mgr.desktop_dirty = false;
+        mgr.pending_reconcile = false;
         mgr.overlays.drain().map(|(_, s)| s.overlay).collect()
     });
     for hwnd in hwnds {
@@ -914,7 +1064,14 @@ pub fn stop() {
     }
 }
 
-fn sync_target(target: isize, minimized: bool, active: bool, style: Style, fast_path: bool) {
+fn sync_target(
+    target: isize,
+    minimized: bool,
+    active: bool,
+    style: Style,
+    fast_path: bool,
+    force_desktop_check: bool,
+) {
     let prev_height = MANAGER.with_borrow(|mgr| {
         mgr.overlays
             .get(&target)
@@ -960,6 +1117,7 @@ fn sync_target(target: isize, minimized: bool, active: bool, style: Style, fast_
     };
 
     let existing = MANAGER.with_borrow(|mgr| mgr.overlays.get(&target).copied());
+    let newly_created = existing.is_none();
     let mut state = match existing {
         Some(s) => s,
         None => {
@@ -989,6 +1147,8 @@ fn sync_target(target: isize, minimized: bool, active: bool, style: Style, fast_
                 unsampled_syncs: 0,
                 bg_cache: [None, None],
                 resample_at: None,
+                last_desktop_check: None,
+                last_sample_try: Some(Instant::now()),
                 frame: geom.frame,
             };
             MANAGER.with_borrow_mut(|mgr| {
@@ -1039,13 +1199,19 @@ fn sync_target(target: isize, minimized: bool, active: bool, style: Style, fast_
         color_changed |= next_bg != state.bg_color;
         state.bg_color = next_bg;
         state.bg_sampled = sampled_live;
+        state.last_sample_try = Some(Instant::now());
     }
     if state.bg_sampled {
         state.bg_cache[bg_slot(active)] = Some(state.bg_color);
         remember_class_color(target, active, state.bg_color);
     }
 
-    let need_render = !state.visible || size_changed || active_changed || color_changed;
+    // Trust the window, not our flag: if something hid the overlay, a flag
+    // that still said "visible" meant it was never shown again.
+    // SAFETY: Read-only visibility query on an overlay owned by this thread.
+    let was_hwnd_visible = unsafe { IsWindowVisible(state.overlay).as_bool() };
+    let was_visible = state.visible && was_hwnd_visible;
+    let need_render = !was_visible || size_changed || active_changed || color_changed;
 
     state.rect = geom.rect;
     state.frame = geom.frame;
@@ -1053,13 +1219,14 @@ fn sync_target(target: isize, minimized: bool, active: bool, style: Style, fast_
     state.maximized = geom.maximized;
     state.active = active;
 
-    // Do not flash a theme-fallback colored block over a title bar we could not
-    // sample yet (e.g. the caption is covered by another window): wait a few
-    // passes for a live sample before showing for the first time.
+    // Do not flash a theme-fallback colored block over an active title bar we
+    // could not sample yet: wait a couple of passes for a live sample.
+    // Background/covered windows cannot be sampled right now, so show them
+    // immediately using the class/DWM/theme color and retry when unobstructed.
     let mut hold_back = false;
     if state.bg_sampled {
         state.unsampled_syncs = 0;
-    } else if !state.visible && state.unsampled_syncs < MAX_UNSAMPLED_SYNCS {
+    } else if active && !state.visible && state.unsampled_syncs < MAX_UNSAMPLED_SYNCS {
         state.unsampled_syncs += 1;
         hold_back = true;
         debug_log(&format!(
@@ -1081,6 +1248,7 @@ fn sync_target(target: isize, minimized: bool, active: bool, style: Style, fast_
             slot.bg_cache = state.bg_cache;
             slot.resample_at = state.resample_at;
             slot.unsampled_syncs = state.unsampled_syncs;
+            slot.last_sample_try = state.last_sample_try;
         }
     });
     if hold_back {
@@ -1091,22 +1259,24 @@ fn sync_target(target: isize, minimized: bool, active: bool, style: Style, fast_
         render_overlay(&state, style);
     }
 
-    follow_virtual_desktop(HWND(target as *mut _), state.overlay);
+    follow_virtual_desktop_if_due(target, state.overlay, newly_created || force_desktop_check);
     let above = insert_after_for_target(HWND(target as *mut _), state.overlay);
-    // Trust the window, not our flag: if something hid the overlay, a flag
-    // that still said "visible" meant it was never shown again.
-    // SAFETY: Read-only visibility query on an overlay owned by this thread.
-    let was_visible = state.visible && unsafe { IsWindowVisible(state.overlay).as_bool() };
     let need_z = above.is_some();
     if was_visible && !size_changed && !pos_changed && !need_z {
         return;
     }
     let flags = if !was_visible {
-        if need_z {
-            SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOMOVE | SWP_NOSIZE
-        } else {
-            SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER
+        let mut f = SWP_NOACTIVATE | SWP_SHOWWINDOW;
+        if !pos_changed {
+            f |= SWP_NOMOVE;
         }
+        if !size_changed {
+            f |= SWP_NOSIZE;
+        }
+        if !need_z {
+            f |= SWP_NOZORDER;
+        }
+        f
     } else if size_changed {
         if need_z {
             SWP_NOACTIVATE
@@ -1168,14 +1338,16 @@ fn sync_target(target: isize, minimized: bool, active: bool, style: Style, fast_
     // Only mark the overlay visible once Windows actually showed it; otherwise
     // the next sync retries instead of believing a hidden overlay is on screen.
     if !was_visible && positioned {
+        // SAFETY: Read-only visibility check on our own overlay HWND.
+        let after_hwnd_visible = unsafe { IsWindowVisible(state.overlay).as_bool() };
         MANAGER.with_borrow_mut(|mgr| {
             if let Some(slot) = mgr.overlays.get_mut(&target) {
-                slot.visible = true;
+                slot.visible = after_hwnd_visible;
             }
         });
         debug_log(&format!(
-            "overlay shown for {target:#x} (colour live={})",
-            state.bg_sampled
+            "overlay shown for {target:#x} (colour live={}, was_state={}, was_hwnd={}, after_hwnd={})",
+            state.bg_sampled, state.visible, was_hwnd_visible, after_hwnd_visible
         ));
     }
 }
@@ -1197,7 +1369,7 @@ fn update_target_state(target: isize, active: bool, style: Style) {
         return;
     };
     if !state.visible {
-        sync_target(target, false, active, style, false);
+        sync_target(target, false, active, style, false, false);
         return;
     }
     let active_changed = state.active != active;
@@ -1229,6 +1401,7 @@ fn update_target_state(target: isize, active: bool, style: Style) {
     state.active = active;
     if state.bg_sampled {
         state.bg_cache[bg_slot(active)] = Some(state.bg_color);
+        remember_class_color(target, active, state.bg_color);
     }
     let color_changed = state.bg_color != before;
     MANAGER.with_borrow_mut(|mgr| {
@@ -1243,21 +1416,8 @@ fn update_target_state(target: isize, active: bool, style: Style) {
     if active_changed || color_changed {
         render_overlay(&state, style);
     }
-    follow_virtual_desktop(HWND(target as *mut _), state.overlay);
-    if let Some(above) = insert_after_for_target(HWND(target as *mut _), state.overlay) {
-        // SAFETY: `state.overlay` is owned by this UI thread.
-        unsafe {
-            let _ = SetWindowPos(
-                state.overlay,
-                Some(above),
-                0,
-                0,
-                0,
-                0,
-                SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
-            );
-        }
-    }
+    follow_virtual_desktop_if_due(target, state.overlay, false);
+    restack_overlay(HWND(target as *mut _), state.overlay);
 }
 
 fn render_for_target(target: isize, style: Style) {
@@ -1735,6 +1895,10 @@ fn insert_after_for_target(target: HWND, overlay: HWND) -> Option<HWND> {
     // SAFETY: Read-only Z-order traversal and style queries.
     unsafe {
         let target_topmost = (GetWindowLongW(target, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0) != 0;
+        let overlay_topmost = (GetWindowLongW(overlay, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0) != 0;
+        if overlay_topmost && !target_topmost {
+            return Some(HWND_NOTOPMOST);
+        }
         let mut cursor = GetWindow(target, GW_HWNDPREV);
         let mut steps = 0usize;
         loop {
@@ -2556,5 +2720,36 @@ mod tests {
         ] {
             assert!(!same_rect(a, moved));
         }
+    }
+
+    #[test]
+    fn sync_guard_blocks_reentrancy_and_releases_on_drop() {
+        let guard = enter_sync(false);
+        assert!(guard.is_some());
+        assert!(enter_sync(true).is_none());
+        let pending = MANAGER.with_borrow(|mgr| mgr.pending_reconcile);
+        assert!(pending);
+        drop(guard);
+        assert!(!MANAGER.with_borrow(|mgr| mgr.busy));
+        assert!(!MANAGER.with_borrow(|mgr| mgr.pending_reconcile));
+        // Clean up any fast_until set by Drop.
+        MANAGER.with_borrow_mut(|mgr| mgr.fast_until = None);
+    }
+
+    #[test]
+    fn desktop_visibility_change_only_marks_dirty_when_enabled() {
+        MANAGER.with_borrow_mut(|mgr| {
+            mgr.style.enabled = false;
+            mgr.desktop_dirty = false;
+        });
+        on_desktop_visibility_changed();
+        assert!(!MANAGER.with_borrow(|mgr| mgr.desktop_dirty));
+        MANAGER.with_borrow_mut(|mgr| mgr.style.enabled = true);
+        on_desktop_visibility_changed();
+        assert!(MANAGER.with_borrow(|mgr| mgr.desktop_dirty));
+        MANAGER.with_borrow_mut(|mgr| {
+            mgr.style.enabled = false;
+            mgr.desktop_dirty = false;
+        });
     }
 }
