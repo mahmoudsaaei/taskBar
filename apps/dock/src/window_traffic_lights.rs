@@ -84,15 +84,15 @@ const DEFAULT_BUTTONS_WIDTH: f32 = 138.0;
 /// Default native caption bar height for standard Win32 / UWP frames.
 const DEFAULT_CAPTION_HEIGHT: f32 = 32.0;
 /// Minimum and maximum measured caption bar height (logical px).
-const MIN_CAPTION_HEIGHT: f32 = 26.0;
-const MAX_CAPTION_HEIGHT: f32 = 52.0;
+const MIN_CAPTION_HEIGHT: f32 = 24.0;
+const MAX_CAPTION_HEIGHT: f32 = 56.0;
 /// Right margin inside the overlay so the red button sits cleanly inside the window edge.
 const RIGHT_INSET: f32 = 14.0;
 /// Windows 11 rounded top-right corner radius for non-maximized windows.
 const WIN11_CORNER_RADIUS: f32 = 8.0;
-/// Width of the soft fade on the left edge of the overlay (logical px).
-/// Stays completely left of Windows' native Minimize glyph (~18 px from left).
-const LEFT_FADE_WIDTH: f32 = 12.0;
+/// Thin horizontal anti-aliasing fade on the left edge of the overlay (logical px).
+/// Kept narrow so a subtle Mica/gradient difference never reads as a vertical bar.
+const LEFT_FADE_WIDTH: f32 = 2.0;
 /// Minimum target window dimensions (logical px) to receive traffic lights.
 const MIN_TARGET_WIDTH: f32 = 240.0;
 const MIN_TARGET_HEIGHT: f32 = 100.0;
@@ -108,9 +108,9 @@ const MAX_TRANSIENT_INELIGIBLE_SYNCS: u8 = 2;
 /// Minimum interval between `EVENT_OBJECT_REORDER`-driven restack passes.
 const REORDER_RESTACK_INTERVAL: Duration = Duration::from_millis(16);
 /// A new live-sampled background must differ from the current one by at least
-/// this much (sum of channel deltas) before it replaces it. Absorbs Mica /
-/// acrylic gradients and anti-aliasing noise that otherwise cause color flicker.
-const BG_HYSTERESIS: i32 = 12;
+/// this much (sum of channel deltas) before it replaces it. Small enough to
+/// eliminate visible seams while still ignoring 1-bit dither noise.
+const BG_HYSTERESIS: i32 = 3;
 /// Upper bound for the Z-order walk in `plan_zorder`.
 const MAX_ZORDER_WALK: usize = 4096;
 /// How often the watchdog re-checks every overlay (and looks for new windows).
@@ -268,6 +268,9 @@ struct Manager {
     class_registered: bool,
     style: Style,
     overlays: HashMap<isize, OverlayState>,
+    /// Per-row sampled title-bar colours for each window so Mica/Acrylic/vertical
+    /// gradients and top borders blend invisibly into the caption bar.
+    row_colors: HashMap<isize, Vec<[u8; 3]>>,
     /// Reverse lookup: overlay HWND value -> target window HWND value.
     by_overlay: HashMap<isize, isize>,
     foreground: isize,
@@ -761,6 +764,7 @@ fn reconcile(tracked: &[(isize, bool)]) {
         for target in dead {
             if let Some(state) = mgr.overlays.remove(&target) {
                 mgr.by_overlay.remove(&(state.overlay.0 as isize));
+                mgr.row_colors.remove(&target);
                 destroyed.push(state.overlay);
             }
         }
@@ -886,9 +890,9 @@ fn quick_check(
                 .is_none_or(|last| now.duration_since(last) >= UNSAMPLE_RETRY_INTERVAL);
         if retry_due {
             state.last_sample_try = Some(now);
-            let (sampled, live) = sample_caption_bg(target, state.rect, false);
+            let (sampled, live, profile) = sample_caption_bg_with_profile(target, state.rect, false);
             let (next, next_live) = resolve_bg(state.bg_color, state.bg_sampled, sampled, live);
-            let changed = next != state.bg_color;
+            let changed = next != state.bg_color || (live && profile.is_some());
             state.bg_color = next;
             state.bg_sampled = next_live;
             if next_live {
@@ -900,6 +904,9 @@ fn quick_check(
                     slot.bg_sampled = state.bg_sampled;
                     slot.bg_cache = state.bg_cache;
                     slot.last_sample_try = state.last_sample_try;
+                }
+                if let Some(rows) = profile {
+                    mgr.row_colors.insert(target, rows);
                 }
             });
             if changed {
@@ -932,9 +939,9 @@ fn run_due_resample(target: isize, style: Style) {
     if Instant::now() < due || !state.visible || !sampling_allowed() {
         return;
     }
-    let (sampled, live) = sample_caption_bg(target, state.rect, false);
+    let (sampled, live, profile) = sample_caption_bg_with_profile(target, state.rect, false);
     let (next, next_live) = resolve_bg(state.bg_color, state.bg_sampled, sampled, live);
-    let changed = next != state.bg_color;
+    let changed = next != state.bg_color || (live && profile.is_some());
     state.bg_color = next;
     state.bg_sampled = next_live;
     if next_live {
@@ -946,6 +953,9 @@ fn run_due_resample(target: isize, style: Style) {
             slot.bg_sampled = state.bg_sampled;
             slot.bg_cache = state.bg_cache;
             slot.resample_at = None;
+        }
+        if let Some(rows) = profile {
+            mgr.row_colors.insert(target, rows);
         }
     });
     if changed {
@@ -1233,6 +1243,15 @@ pub fn on_minimize_start(hwnd: isize) {
     if let Some(overlay) = overlay_to_hide {
         hide_hwnd(overlay);
         restack_all();
+    } else if let Some(overlay) = MANAGER.with_borrow(|mgr| {
+        mgr.overlays
+            .get(&hwnd)
+            .filter(|s| s.visible)
+            .map(|s| s.overlay)
+    }) {
+        // Keep the overlay glued directly above the target right up until it
+        // leaves the screen so native caption buttons don't flash.
+        let _ = restack_overlay(target_hwnd, overlay);
     }
     request_fast_watchdog();
 }
@@ -1240,6 +1259,7 @@ pub fn on_minimize_start(hwnd: isize) {
 /// Immediately destroys the overlay for a closed window.
 pub fn on_window_destroyed(hwnd: isize) {
     let overlay = MANAGER.with_borrow_mut(|mgr| {
+        mgr.row_colors.remove(&hwnd);
         let state = mgr.overlays.remove(&hwnd)?;
         mgr.by_overlay.remove(&(state.overlay.0 as isize));
         Some(state.overlay)
@@ -1267,11 +1287,11 @@ pub fn on_window_redraw(hwnd: isize) {
     let Some((mut state, style)) = entry else {
         return;
     };
-    let (sampled_bg, sampled_now) = sample_caption_bg(hwnd, state.rect, false);
+    let (sampled_bg, sampled_now, profile) = sample_caption_bg_with_profile(hwnd, state.rect, false);
     let (next_bg, sampled_live) =
         resolve_bg(state.bg_color, state.bg_sampled, sampled_bg, sampled_now);
-    if next_bg != state.bg_color || state.bg_sampled != sampled_live {
-        let color_changed = next_bg != state.bg_color;
+    if next_bg != state.bg_color || state.bg_sampled != sampled_live || (sampled_now && profile.is_some()) {
+        let color_changed = next_bg != state.bg_color || (sampled_now && profile.is_some());
         state.bg_color = next_bg;
         state.bg_sampled = sampled_live;
         if sampled_live {
@@ -1282,6 +1302,9 @@ pub fn on_window_redraw(hwnd: isize) {
                 slot.bg_color = next_bg;
                 slot.bg_sampled = sampled_live;
                 slot.bg_cache = state.bg_cache;
+            }
+            if let Some(rows) = profile {
+                mgr.row_colors.insert(hwnd, rows);
             }
         });
         if color_changed {
@@ -1297,6 +1320,7 @@ pub fn on_theme_changed() {
         if !mgr.style.enabled {
             return (false, mgr.style, Vec::new());
         }
+        mgr.row_colors.clear();
         for state in mgr.overlays.values_mut() {
             state.bg_sampled = false;
             state.bg_cache = [None, None];
@@ -1323,6 +1347,7 @@ pub fn stop() {
     stop_watchdog();
     let hwnds: Vec<HWND> = MANAGER.with_borrow_mut(|mgr| {
         mgr.by_overlay.clear();
+        mgr.row_colors.clear();
         mgr.rejected.clear();
         mgr.desktop_dirty = false;
         mgr.pending_reconcile = false;
@@ -1342,9 +1367,16 @@ fn sync_target(
     fast_path: bool,
     force_desktop_check: bool,
 ) {
+    // Don't carry a restored height into maximized mode (or vice versa), or
+    // the old caption height biases the new layout measurement.
+    let target_hwnd_pre = HWND(target as *mut _);
+    // SAFETY: Read-only maximize query.
+    let target_zoomed = unsafe { IsZoomed(target_hwnd_pre).as_bool() };
+    let target_scale = window_scale(target_hwnd_pre).max(0.5);
     let prev_height = MANAGER.with_borrow(|mgr| {
         mgr.overlays
             .get(&target)
+            .filter(|s| s.maximized == target_zoomed && (s.scale - target_scale).abs() <= 0.01)
             .map(|s| s.rect.bottom - s.rect.top)
             .filter(|&h| h > 0)
     });
@@ -1424,12 +1456,13 @@ fn sync_target(
             };
             debug_log(&format!("overlay created for {target:#x}"));
             let allow_live = sampling_allowed();
-            let (initial_bg, sampled_live) = if allow_live {
-                sample_caption_bg(target, geom.rect, true)
+            let (initial_bg, sampled_live, initial_profile) = if allow_live {
+                sample_caption_bg_with_profile(target, geom.rect, true)
             } else {
                 (
                     dwm_caption_color(target).unwrap_or_else(|| fallback_caption_bg(target)),
                     false,
+                    None,
                 )
             };
             let created = OverlayState {
@@ -1457,6 +1490,9 @@ fn sync_target(
             MANAGER.with_borrow_mut(|mgr| {
                 mgr.by_overlay.insert(overlay.0 as isize, target);
                 mgr.overlays.insert(target, created);
+                if let Some(rows) = initial_profile {
+                    mgr.row_colors.insert(target, rows);
+                }
             });
             created
         }
@@ -1495,15 +1531,18 @@ fn sync_target(
     }
 
     let can_sample = sampling_allowed();
+    let mut new_profile: Option<Vec<[u8; 3]>> = None;
     if need_sample && can_sample {
-        let (sampled_bg, sampled_now) = sample_caption_bg(target, geom.rect, !state.visible);
+        let (sampled_bg, sampled_now, profile) =
+            sample_caption_bg_with_profile(target, geom.rect, !state.visible);
         // A failed or noisy sample must never overwrite a good live color.
         let (next_bg, sampled_live) =
             resolve_bg(state.bg_color, state.bg_sampled, sampled_bg, sampled_now);
-        color_changed |= next_bg != state.bg_color;
+        color_changed |= next_bg != state.bg_color || (sampled_now && profile.is_some());
         state.bg_color = next_bg;
         state.bg_sampled = sampled_live;
         state.last_sample_try = Some(Instant::now());
+        new_profile = profile;
     } else if need_sample && !state.bg_sampled {
         // While a minimize/restore animation is fading, use only this window's
         // own DWM/theme colour — never borrow another window's pixels.
@@ -1548,15 +1587,23 @@ fn sync_target(
             slot.resample_at = state.resample_at;
             slot.last_sample_try = state.last_sample_try;
         }
+        if layout_changed {
+            mgr.row_colors.remove(&target);
+        }
+        if let Some(rows) = new_profile {
+            mgr.row_colors.insert(target, rows);
+        }
     });
 
-    if need_render {
-        render_overlay(&state, style);
-    }
+    let rendered_ok = if need_render {
+        render_overlay(&state, style)
+    } else {
+        false
+    };
 
     follow_virtual_desktop_if_due(target, state.overlay, newly_created || force_desktop_check);
     let target_hwnd = HWND(target as *mut _);
-    if was_visible && !size_changed && !pos_changed {
+    if was_visible && ((!size_changed && !pos_changed) || rendered_ok) {
         let _ = restack_overlay(target_hwnd, state.overlay);
         return;
     }
@@ -1629,6 +1676,7 @@ fn update_target_state(target: isize, active: bool, style: Style) {
     let active_changed = state.active != active;
     let before = state.bg_color;
     let can_sample = sampling_allowed();
+    let mut new_profile: Option<Vec<[u8; 3]>> = None;
     if active_changed {
         match state.bg_cache[bg_slot(active)] {
             // Known colour for the new state: use it now; the delayed sample
@@ -1638,11 +1686,13 @@ fn update_target_state(target: isize, active: bool, style: Style) {
                 state.bg_sampled = true;
             }
             None if can_sample => {
-                let (sampled_bg, sampled_now) = sample_caption_bg(target, state.rect, false);
+                let (sampled_bg, sampled_now, profile) =
+                    sample_caption_bg_with_profile(target, state.rect, false);
                 let (next_bg, sampled_live) =
                     resolve_bg(state.bg_color, state.bg_sampled, sampled_bg, sampled_now);
                 state.bg_color = next_bg;
                 state.bg_sampled = sampled_live;
+                new_profile = profile;
             }
             None => {
                 state.bg_color =
@@ -1659,17 +1709,19 @@ fn update_target_state(target: isize, active: bool, style: Style) {
                 },
         );
     } else if !state.bg_sampled && can_sample {
-        let (sampled_bg, sampled_now) = sample_caption_bg(target, state.rect, false);
+        let (sampled_bg, sampled_now, profile) =
+            sample_caption_bg_with_profile(target, state.rect, false);
         let (next_bg, sampled_live) =
             resolve_bg(state.bg_color, state.bg_sampled, sampled_bg, sampled_now);
         state.bg_color = next_bg;
         state.bg_sampled = sampled_live;
+        new_profile = profile;
     }
     state.active = active;
     if state.bg_sampled {
         state.bg_cache[bg_slot(active)] = Some(state.bg_color);
     }
-    let color_changed = state.bg_color != before;
+    let color_changed = state.bg_color != before || new_profile.is_some();
     MANAGER.with_borrow_mut(|mgr| {
         if let Some(slot) = mgr.overlays.get_mut(&target) {
             slot.active = state.active;
@@ -1677,6 +1729,12 @@ fn update_target_state(target: isize, active: bool, style: Style) {
             slot.bg_sampled = state.bg_sampled;
             slot.bg_cache = state.bg_cache;
             slot.resample_at = state.resample_at;
+        }
+        if active_changed && new_profile.is_none() {
+            mgr.row_colors.remove(&target);
+        }
+        if let Some(rows) = new_profile {
+            mgr.row_colors.insert(target, rows);
         }
     });
     if active_changed || color_changed {
@@ -2009,8 +2067,8 @@ fn is_custom_chrome_class(class: &str) -> bool {
 }
 
 /// Scans the unobstructed caption strip (or the button bar itself while the
-/// overlay is still hidden) to find the exact pixel row where the caption bar
-/// meets the window content.
+/// overlay is still hidden) with 1-pixel vertical precision in a single
+/// `BitBlt` to find the exact row where the caption bar meets the content.
 fn detect_caption_height(
     target: isize,
     left: i32,
@@ -2020,68 +2078,79 @@ fn detect_caption_height(
     scale: f32,
     fallback_h: i32,
     prev_h: Option<i32>,
-) -> i32 {
+) -> Option<i32> {
     let allow_inside = prev_h.is_none();
     let (strip_start, strip_end) = if allow_inside {
         // Overlay is hidden: sample across the native button bar itself, where
         // the dominant color cleanly ignores the thin − □ × glyphs.
-        (left + (4.0 * scale).round() as i32, right - (4.0 * scale).round() as i32)
+        (
+            left + (4.0 * scale).round() as i32,
+            right - (4.0 * scale).round() as i32,
+        )
     } else {
-        // Overlay is visible: sample a wide strip to the left so tabs/icons
-        // next to the Minimize button cannot fool the dominant row color.
-        let start = (left - (96.0 * scale).round() as i32).max(visible_left + 8);
+        // Overlay is visible: sample immediately to the left of Minimize so
+        // buttons/overlay never interfere.
+        let start = (left - (64.0 * scale).round() as i32).max(visible_left + 8);
         let end = left - (4.0 * scale).round() as i32;
         (start, end)
     };
     let strip_w = strip_end - strip_start;
     if strip_w < 16 {
-        return prev_h.unwrap_or(fallback_h);
+        return None;
     }
-    let probe_x = strip_start + strip_w / 2;
-    let y_ref = top + (3.0 * scale).round().max(2.0) as i32;
-    if !is_point_on_target(target, probe_x, y_ref) {
-        return prev_h.unwrap_or(fallback_h);
-    }
-    let Some(base_color) = sample::row_color(strip_start, y_ref, strip_w) else {
-        return prev_h.unwrap_or(fallback_h);
-    };
-
     let min_h = (MIN_CAPTION_HEIGHT * scale).round() as i32;
     let max_h = (MAX_CAPTION_HEIGHT * scale).round() as i32;
-    let step = (2.0 * scale).round().max(1.0) as i32;
+    let ref_y = top + (6.0 * scale).round().max(4.0) as i32;
+    if !is_strip_on_target(target, strip_start, strip_end - 1, ref_y) {
+        return None;
+    }
+    let rows = sample::column_colors(strip_start, top, strip_w, max_h)?;
+    let ref_start = (4.0 * scale).round().max(2.0) as usize;
+    let ref_end = (12.0 * scale).round().max(ref_start as f32 + 2.0) as usize;
+    let ref_end = ref_end.min(rows.len());
+    if ref_start >= ref_end {
+        return None;
+    }
+    // Use the median row colour across the upper interior of the title bar so
+    // a 1px top highlight or border never skews the reference colour.
+    let base_color = median_color(&rows[ref_start..ref_end]);
+
     let mut consecutive_diff = 0u8;
     let mut detected: Option<i32> = None;
-
-    let mut dy = min_h;
-    while dy <= max_h {
-        let y = top + dy;
-        if !is_point_on_target(target, probe_x, y) {
-            break;
-        }
-        if let Some(row) = sample::row_color(strip_start, y, strip_w) {
-            if color_distance(row, base_color) > 16 {
-                consecutive_diff += 1;
-                if consecutive_diff >= 2 {
-                    // Edge began at the previous step.
-                    detected = Some((dy - step).clamp(min_h, max_h));
-                    break;
+    let start_dy = (min_h.max(0) as usize).min(rows.len());
+    for (dy, &row) in rows.iter().enumerate().skip(start_dy) {
+        if color_distance(row, base_color) > 10 {
+            consecutive_diff += 1;
+            if consecutive_diff >= 2 {
+                let candidate = (dy as i32 - 1).clamp(min_h, max_h);
+                if is_strip_on_target(target, strip_start, strip_end - 1, top + candidate) {
+                    detected = Some(candidate);
                 }
-            } else {
-                consecutive_diff = 0;
+                break;
             }
+        } else {
+            consecutive_diff = 0;
         }
-        dy += step;
     }
 
-    // If no edge was found this time (probe hit another window, similar colors,
-    // ...), keep the previous height instead of jumping to the generic fallback.
-    let chosen = detected.or(prev_h).unwrap_or(fallback_h);
-    if let Some(prev) = prev_h
-        && (chosen - prev).abs() <= 2
+    let _ = fallback_h;
+    if let (Some(det), Some(prev)) = (detected, prev_h)
+        && (det - prev).abs() <= 1
     {
-        return prev;
+        return Some(prev);
     }
-    chosen
+    detected
+}
+
+fn median_color(colors: &[[u8; 3]]) -> [u8; 3] {
+    let mut rs: Vec<u8> = colors.iter().map(|c| c[0]).collect();
+    let mut gs: Vec<u8> = colors.iter().map(|c| c[1]).collect();
+    let mut bs: Vec<u8> = colors.iter().map(|c| c[2]).collect();
+    rs.sort_unstable();
+    gs.sort_unstable();
+    bs.sort_unstable();
+    let mid = colors.len() / 2;
+    [rs[mid], gs[mid], bs[mid]]
 }
 
 fn fallback_buttons_rect(
@@ -2126,7 +2195,10 @@ fn fallback_buttons_rect(
     let right = visible.right - right_pad;
     let left = (right - width).max(visible.left);
     let top = visible.top + top_pad;
-    let detected = detect_caption_height(
+    // Trust a clean pixel-detected edge directly across the full caption range
+    // so apps with taller/shorter tab strips neither overhang nor expose the
+    // native hover strip beneath the overlay.
+    let height = detect_caption_height(
         target,
         left,
         right,
@@ -2135,29 +2207,9 @@ fn fallback_buttons_rect(
         scale,
         fallback_h,
         prev_height,
-    );
-    // For apps whose title-bar height is known, the colour scan may only
-    // refine it slightly. Tabs, icons and gradients next to the buttons made
-    // it jump between 39, 51 and 60 px for one Chrome window, so the overlay
-    // kept changing size and sometimes left the native glyphs showing.
-    let known = matches!(
-        class,
-        "CabinetWClass"
-            | "Chrome_WidgetWin_1"
-            | "MozillaWindowClass"
-            | "CASCADIA_HOSTING_WINDOW_CLASS"
-            | "ApplicationFrameWindow"
-    );
-    let height = if known {
-        let slack = (fallback_h as f32 * 0.06).round() as i32;
-        if (detected - fallback_h).abs() <= slack {
-            detected
-        } else {
-            fallback_h
-        }
-    } else {
-        detected
-    };
+    )
+    .or(prev_height)
+    .unwrap_or(fallback_h);
     RECT {
         left,
         top,
@@ -2297,62 +2349,85 @@ fn is_strip_on_target(target: isize, left: i32, right: i32, y: i32) -> bool {
         && is_point_on_target(target, right, y)
 }
 
-/// Samples the target window's actual caption background color.
-/// Returns `(rgb, sampled_live)` where `sampled_live` is `false` only when
-/// we had to fall back to OS/DWM hints (so callers know to retry later).
-fn sample_caption_bg(target: isize, rect: RECT, allow_inside: bool) -> ([u8; 3], bool) {
+/// Smooths isolated outlier rows (e.g. a thin glyph/icon crossing the sampled
+/// strip) while keeping real vertical gradients and the top border intact.
+fn smooth_row_profile(mut rows: Vec<[u8; 3]>) -> Vec<[u8; 3]> {
+    if rows.len() < 3 {
+        return rows;
+    }
+    let orig = rows.clone();
+    for i in 1..(rows.len() - 1) {
+        let prev = orig[i - 1];
+        let curr = orig[i];
+        let next = orig[i + 1];
+        if color_distance(prev, next) <= 12
+            && color_distance(curr, prev) > 20
+            && color_distance(curr, next) > 20
+        {
+            rows[i] = [
+                ((u16::from(prev[0]) + u16::from(next[0])) / 2) as u8,
+                ((u16::from(prev[1]) + u16::from(next[1])) / 2) as u8,
+                ((u16::from(prev[2]) + u16::from(next[2])) / 2) as u8,
+            ];
+        }
+    }
+    rows
+}
+
+/// Samples the target window's actual caption background color **and** its
+/// per-row vertical gradient profile in a single `BitBlt` where possible.
+/// Returns `(representative_rgb, sampled_live, per_row_colors)`.
+fn sample_caption_bg_with_profile(
+    target: isize,
+    rect: RECT,
+    allow_inside: bool,
+) -> ([u8; 3], bool, Option<Vec<[u8; 3]>>) {
     let height = (rect.bottom - rect.top).max(1);
     let y_top = rect.top + 4.min(height.saturating_sub(1));
-    let y_mid = rect.top + (height / 2).max(2).min(height.saturating_sub(1));
+    let y_bot = rect.bottom - 1;
 
-    // 1. When the overlay is still hidden, sample directly across the native
-    //    button bar itself — its dominant color is guaranteed to match the
-    //    exact background behind the buttons.
+    // 1. Sample the vertical column immediately to the LEFT of the overlay:
+    //    this gives an exact row-by-row match (Mica/Acrylic gradients, top
+    //    highlight, bottom edge) even when the overlay is already visible.
+    let scale = window_scale(HWND(target as *mut _)).max(0.5);
+    let left_start = rect.left - (48.0 * scale).round() as i32;
+    let left_end = rect.left - (3.0 * scale).round().max(2.0) as i32;
+    if left_end > left_start + 12 {
+        let sample_w = left_end - left_start;
+        if is_strip_on_target(target, left_start, left_end - 1, y_top)
+            && is_strip_on_target(target, left_start, left_end - 1, y_bot)
+            && let Some(rows) = sample::column_colors(left_start, rect.top, sample_w, height)
+        {
+            let smoothed = smooth_row_profile(rows);
+            let rep = smoothed[smoothed.len() / 2];
+            return (rep, true, Some(smoothed));
+        }
+    }
+
+    // 2. When the overlay is still hidden, sample directly across the native
+    //    button bar itself — dominant colour cleanly ignores thin − □ × glyphs.
     if allow_inside {
         let width = (rect.right - rect.left - 8).max(16);
         let strip_l = rect.left + 4;
         let strip_r = strip_l + width - 1;
-        if is_strip_on_target(target, strip_l, strip_r, y_mid)
-            && let Some(color) = sample::row_color(strip_l, y_mid, width)
-        {
-            return (color, true);
-        }
         if is_strip_on_target(target, strip_l, strip_r, y_top)
-            && let Some(color) = sample::row_color(strip_l, y_top, width)
+            && is_strip_on_target(target, strip_l, strip_r, y_bot)
+            && let Some(rows) = sample::column_colors(strip_l, rect.top, width, height)
         {
-            return (color, true);
-        }
-    }
-
-    // 2. Sample the live, unobstructed titlebar strip immediately to the LEFT
-    //    of the overlay (wide enough that small icons next to Minimize don't
-    //    override the dominant background color).
-    let left_start = rect.left - 96;
-    let left_end = rect.left - 4;
-    if left_end > left_start + 16 {
-        let sample_w = left_end - left_start;
-        if is_strip_on_target(target, left_start, left_end - 1, y_top) {
-            let top_color = sample::row_color(left_start, y_top, sample_w);
-            let mid_color = is_strip_on_target(target, left_start, left_end - 1, y_mid)
-                .then(|| sample::row_color(left_start, y_mid, sample_w))
-                .flatten();
-            match (top_color, mid_color) {
-                (Some(t), Some(m)) if color_distance(t, m) <= 24 => return (m, true),
-                (Some(t), _) => return (t, true),
-                (None, Some(m)) => return (m, true),
-                (None, None) => {}
-            }
+            let smoothed = smooth_row_profile(rows);
+            let rep = median_color(&smoothed);
+            return (rep, true, Some(smoothed));
         }
     }
 
     // 3. Explicit DWM caption color (only when the app set a real color).
     if let Some(dwm) = dwm_caption_color(target) {
-        return (dwm, false);
+        return (dwm, false, None);
     }
 
     // 4. Last-resort theme fallback; keep `sampled_live = false` so we retry
     //    once the window paints and is unobstructed.
-    (fallback_caption_bg(target), false)
+    (fallback_caption_bg(target), false, None)
 }
 
 /// Decides whether a freshly sampled caption color should replace the current
@@ -2516,7 +2591,7 @@ fn hit_test_button(
         .map(|(control, _)| control)
 }
 
-fn render_overlay(state: &OverlayState, style: Style) {
+fn render_overlay(state: &OverlayState, style: Style) -> bool {
     let width = (state.rect.right - state.rect.left).max(1);
     let height = (state.rect.bottom - state.rect.top).max(1);
     let w_f = width as f32;
@@ -2546,10 +2621,11 @@ fn render_overlay(state: &OverlayState, style: Style) {
     // SAFETY: Creates a temporary top-down 32-bit DIB section, fills it with
     // premultiplied BGRA pixels, uploads via `UpdateLayeredWindow`, and frees
     // every GDI handle before returning.
+    let mut updated = false;
     unsafe {
         let screen = GetDC(None);
         if screen.is_invalid() {
-            return;
+            return false;
         }
         let memory = CreateCompatibleDC(Some(screen));
         let mut bits = std::ptr::null_mut();
@@ -2559,11 +2635,18 @@ fn render_overlay(state: &OverlayState, style: Style) {
         {
             let previous = SelectObject(memory, bitmap.into());
             let pixels = std::slice::from_raw_parts_mut(bits.cast::<u32>(), (width * height) as usize);
+            let row_colors = MANAGER.with_borrow(|mgr| {
+                mgr.row_colors
+                    .get(&state.target)
+                    .filter(|rows| rows.len() == height as usize)
+                    .cloned()
+            });
             paint_pixels(
                 pixels,
                 width as usize,
                 height as usize,
                 state.bg_color,
+                row_colors.as_deref(),
                 corner_r,
                 fade_w,
                 centers,
@@ -2587,7 +2670,7 @@ fn render_overlay(state: &OverlayState, style: Style) {
                 SourceConstantAlpha: 255,
                 AlphaFormat: AC_SRC_ALPHA as u8,
             };
-            if let Err(error) = UpdateLayeredWindow(
+            match UpdateLayeredWindow(
                 state.overlay,
                 Some(screen),
                 Some(&dst),
@@ -2598,10 +2681,13 @@ fn render_overlay(state: &OverlayState, style: Style) {
                 Some(&blend),
                 ULW_ALPHA,
             ) {
-                debug_log(&format!(
-                    "UpdateLayeredWindow failed for {:#x}: {error}",
-                    state.target
-                ));
+                Ok(()) => updated = true,
+                Err(error) => {
+                    debug_log(&format!(
+                        "UpdateLayeredWindow failed for {:#x}: {error}",
+                        state.target
+                    ));
+                }
             }
             SelectObject(memory, previous);
             let _ = DeleteObject(bitmap.into());
@@ -2609,6 +2695,7 @@ fn render_overlay(state: &OverlayState, style: Style) {
         let _ = DeleteDC(memory);
         ReleaseDC(None, screen);
     }
+    updated
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2617,6 +2704,7 @@ fn paint_pixels(
     width: usize,
     height: usize,
     bg: [u8; 3],
+    row_colors: Option<&[[u8; 3]]>,
     corner_r: f32,
     fade_w: f32,
     centers: [(f32, f32); 3],
@@ -2626,9 +2714,9 @@ fn paint_pixels(
     pressed: Option<WindowControl>,
 ) {
     let w_f = width as f32;
-    let [bg_r, bg_g, bg_b] = bg;
 
     for y in 0..height {
+        let [bg_r, bg_g, bg_b] = row_colors.and_then(|rows| rows.get(y)).copied().unwrap_or(bg);
         let py = y as f32 + 0.5;
         let row_offset = y * width;
         for x in 0..width {
@@ -3008,8 +3096,9 @@ mod tests {
             w,
             h,
             [32, 32, 32],
+            None,
             8.0,
-            12.0,
+            2.0,
             centers,
             radius,
             true,
@@ -3019,9 +3108,19 @@ mod tests {
         // Very top-right pixel should be fully transparent (outside corner radius).
         assert_eq!(pixels[w - 1] >> 24, 0);
         // Far left edge fades smoothly from transparent.
-        assert!((pixels[(h - 1) * w] >> 24) < 32);
+        assert!((pixels[(h - 1) * w] >> 24) < 64);
         // Past the fade width (under the native caption buttons), fully opaque.
         assert_eq!(pixels[(h - 1) * w + 20] >> 24, 255);
+    }
+
+    #[test]
+    fn smooth_row_profile_replaces_isolated_outlier_but_keeps_gradient() {
+        let rows = vec![[30, 30, 30], [240, 240, 240], [32, 32, 32], [40, 40, 40]];
+        let smoothed = smooth_row_profile(rows);
+        assert_eq!(smoothed[0], [30, 30, 30]);
+        assert_eq!(smoothed[1], [31, 31, 31]);
+        assert_eq!(smoothed[2], [32, 32, 32]);
+        assert_eq!(smoothed[3], [40, 40, 40]);
     }
 
     #[test]

@@ -49,6 +49,61 @@ pub fn row_color(x: i32, y: i32, width: i32) -> Option<[u8; 3]> {
     }
 }
 
+/// The most frequent colour of each row in the screen rectangle starting at
+/// `(x, y)` with dimensions `(width, height)`. Row 0 is the top row.
+/// `None` if Windows does not give the pixels (locked session, for one).
+#[must_use]
+pub fn column_colors(x: i32, y: i32, width: i32, height: i32) -> Option<Vec<[u8; 3]>> {
+    let w = usize::try_from(width).ok().filter(|v| *v > 0)?;
+    let h = usize::try_from(height).ok().filter(|v| *v > 0)?;
+    let len = w.checked_mul(h)?;
+    let info = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: width,
+            biHeight: -height, // top-down DIB so index 0 is the top row
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    // SAFETY: Every handle created here is released before returning, and
+    // `bits` holds `width * height` 32-bit pixels while the bitmap lives.
+    unsafe {
+        let screen = GetDC(None);
+        if screen.is_invalid() {
+            return None;
+        }
+        let memory = CreateCompatibleDC(Some(screen));
+        let mut bits = std::ptr::null_mut();
+        let rows = CreateDIBSection(Some(screen), &info, DIB_RGB_COLORS, &mut bits, None, 0)
+            .ok()
+            .and_then(|bitmap| {
+                let previous = SelectObject(memory, bitmap.into());
+                let copied =
+                    BitBlt(memory, 0, 0, width, height, Some(screen), x, y, SRCCOPY).is_ok();
+                let rows = (copied && !bits.is_null())
+                    .then(|| rows_dominant(std::slice::from_raw_parts(bits.cast::<u32>(), len), w))
+                    .flatten();
+                SelectObject(memory, previous);
+                let _ = DeleteObject(bitmap.into());
+                rows
+            });
+        let _ = DeleteDC(memory);
+        ReleaseDC(None, screen);
+        rows
+    }
+}
+
+fn rows_dominant(pixels: &[u32], width: usize) -> Option<Vec<[u8; 3]>> {
+    if width == 0 || pixels.is_empty() {
+        return None;
+    }
+    pixels.chunks_exact(width).map(dominant).collect()
+}
+
 /// Whether dark content reads better than light content over `color`.
 #[must_use]
 pub fn is_light([r, g, b]: [u8; 3]) -> bool {
@@ -90,5 +145,18 @@ mod tests {
         assert!(is_light([255, 255, 255]));
         assert!(!is_light([32, 33, 36]));
         assert!(!is_light([0, 90, 200]));
+    }
+
+    #[test]
+    fn rows_dominant_preserves_top_to_bottom_row_colors() {
+        let pixels = [
+            0x0010_2030, 0x0010_2030, 0x00FF_FFFF,
+            0x0040_5060, 0x0040_5060, 0x0000_0000,
+        ];
+        assert_eq!(
+            rows_dominant(&pixels, 3),
+            Some(vec![[0x10, 0x20, 0x30], [0x40, 0x50, 0x60]])
+        );
+        assert_eq!(rows_dominant(&[], 3), None);
     }
 }
