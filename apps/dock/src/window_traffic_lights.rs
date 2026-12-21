@@ -23,6 +23,7 @@ use std::{
 
 use muelle_core::preview::WindowControl;
 use muelle_shell::{
+    icons::IconImage,
     sample,
     tracker::{self, TrackedWindow},
 };
@@ -134,7 +135,10 @@ const RESAMPLE_DELAY: Duration = Duration::from_millis(280);
 /// After a window starts minimizing or restoring, pause live screen sampling
 /// briefly so a shrinking click-through `stand_in` or DWM fade of a light
 /// window cannot bleed into a dark window uncovered underneath.
-const COLOR_SAMPLE_COOLDOWN: Duration = Duration::from_millis(450);
+const COLOR_SAMPLE_COOLDOWN: Duration = Duration::from_millis(550);
+/// Maximum vertical row delta from the title-bar base colour before a row is
+/// treated as a pill button/icon/tab outlier (keeps subtle Mica gradients).
+const MAX_ROW_DEVIATION: i32 = 28;
 /// Maximum time to keep a minimizing window's overlay visible while waiting
 /// for `IsIconic` / hide / cloak to confirm the window has left the screen.
 const MINIMIZE_HIDE_TIMEOUT: Duration = Duration::from_millis(250);
@@ -223,6 +227,9 @@ struct OverlayState {
     /// When the target started minimizing; the overlay stays up until the
     /// window is actually iconic/hidden/cloaked (or `MINIMIZE_HIDE_TIMEOUT`).
     minimizing_at: Option<Instant>,
+    /// Set while a genie minimize `stand_in` is visible so the live overlay
+    /// stays pinned right above it until the strips take off.
+    flight_pinned: Option<HWND>,
     /// The last live caption colour seen for `[inactive, active]`, so a
     /// window changing state gets its colour back at once instead of
     /// depending on a sample taken in the middle of DWM's fade.
@@ -431,7 +438,7 @@ unsafe extern "system" fn click_proc(_: HWND, _: u32, _: usize, _: u32) {
             mgr.buttons_down = down;
             mgr.burst_until = Some(now + CLICK_BURST);
         }
-        let minimizing: Vec<(isize, Instant)> = mgr
+        let minimizing: Vec<(isize, Instant, bool)> = mgr
             .overlays
             .iter()
             .filter_map(|(&target, state)| {
@@ -439,20 +446,30 @@ unsafe extern "system" fn click_proc(_: HWND, _: u32, _: usize, _: u32) {
                     .visible
                     .then_some(state.minimizing_at)
                     .flatten()
-                    .map(|at| (target, at))
+                    .map(|at| (target, at, state.flight_pinned.is_some()))
             })
             .collect();
-        (mgr.burst_until.is_some_and(|until| now < until), minimizing)
+        (
+            mgr.burst_until.is_some_and(|until| now < until),
+            minimizing,
+        )
     });
     let mut hid_any = false;
-    for (target, started) in minimizing {
+    for (target, started, flight_pinned) in minimizing {
         let hwnd = HWND(target as *mut _);
-        // SAFETY: Read-only visibility queries.
-        let gone = unsafe {
-            !IsWindow(Some(hwnd)).as_bool()
-                || IsIconic(hwnd).as_bool()
-                || !IsWindowVisible(hwnd).as_bool()
-                || is_cloaked(hwnd)
+        // While a genie `stand_in` is covering the minimizing window, keep
+        // the live overlay pinned above it until `hide_for_flight` runs (or
+        // the safety timeout elapses).
+        let gone = if flight_pinned {
+            false
+        } else {
+            // SAFETY: Read-only visibility queries.
+            unsafe {
+                !IsWindow(Some(hwnd)).as_bool()
+                    || IsIconic(hwnd).as_bool()
+                    || !IsWindowVisible(hwnd).as_bool()
+                    || is_cloaked(hwnd)
+            }
         };
         if should_hide_minimizing(gone, now.saturating_duration_since(started)) {
             let hide = MANAGER.with_borrow_mut(|mgr| {
@@ -462,6 +479,7 @@ unsafe extern "system" fn click_proc(_: HWND, _: u32, _: usize, _: u32) {
                 }
                 state.visible = false;
                 state.minimizing_at = None;
+                state.flight_pinned = None;
                 state.hovered = false;
                 state.pressed = None;
                 state.tracking_leave = false;
@@ -469,14 +487,200 @@ unsafe extern "system" fn click_proc(_: HWND, _: u32, _: usize, _: u32) {
             });
             if let Some(hwnd_to_hide) = hide {
                 debug_log(&format!(
-                    "hidden after minimize transition {target:#x} (gone={gone})"
+                    "hidden after minimize transition {target:#x} (gone={gone}, flight_pinned={flight_pinned})"
                 ));
                 hide_hwnd(hwnd_to_hide);
                 hid_any = true;
             }
         }
     }
-    if run || hid_any {
+    if run {
+        // Track maximize/restore frame jumps at 20 ms cadence right after any
+        // click (e.g. green button or double-clicking a title bar).
+        let front_moved = MANAGER.with_borrow(|mgr| {
+            if !mgr.style.enabled || mgr.busy {
+                return None;
+            }
+            let fg = mgr.foreground;
+            let state = mgr.overlays.get(&fg)?;
+            if state.flight_pinned.is_some() {
+                return None;
+            }
+            let rect = tracker::visible_rect(fg)?;
+            (!same_rect(rect, state.frame)).then_some((fg, mgr.style))
+        });
+        if let Some((fg, style)) = front_moved
+            && let Some(_guard) = enter_sync(true)
+        {
+            sync_target(fg, false, true, style, true, false);
+        }
+        restack_all();
+    } else if hid_any {
+        restack_all();
+    }
+}
+
+/// Snapshot of a window's traffic-light overlay so the genie capture worker
+/// can composite the exact lights directly onto the flying screenshot (never
+/// showing the target window's native Windows buttons during minimize/restore).
+#[derive(Clone, Debug)]
+pub struct CapturePatch {
+    rect: RECT,
+    scale: f32,
+    maximized: bool,
+    active: bool,
+    bg_color: [u8; 3],
+    row_colors: Option<Vec<[u8; 3]>>,
+    style: Style,
+}
+
+/// Captures the current traffic-light overlay parameters for `target`.
+#[must_use]
+pub fn capture_patch(target: isize) -> Option<CapturePatch> {
+    MANAGER.with_borrow(|mgr| {
+        if !mgr.style.enabled {
+            return None;
+        }
+        let state = mgr.overlays.get(&target)?;
+        if state.rect.right <= state.rect.left || state.rect.bottom <= state.rect.top {
+            return None;
+        }
+        Some(CapturePatch {
+            rect: state.rect,
+            scale: state.scale,
+            maximized: state.maximized,
+            active: state.active,
+            bg_color: state.bg_color,
+            row_colors: mgr.row_colors.get(&target).cloned(),
+            style: mgr.style,
+        })
+    })
+}
+
+/// Composites `patch` directly onto a BGRA capture image whose top-left screen
+/// coordinate is `origin`. Thread-safe: touches no Win32 state or TLS.
+pub fn paint_patch_onto_image(patch: &CapturePatch, image: &mut IconImage, origin: (i32, i32)) {
+    let pw = (patch.rect.right - patch.rect.left).max(0);
+    let ph = (patch.rect.bottom - patch.rect.top).max(0);
+    if pw == 0 || ph == 0 || image.width == 0 || image.height == 0 {
+        return;
+    }
+    let w_f = pw as f32;
+    let h_f = ph as f32;
+    let (centers, radius) = button_layout(w_f, h_f, patch.scale, patch.style);
+    let corner_r = if patch.maximized {
+        0.0
+    } else {
+        (WIN11_CORNER_RADIUS * patch.scale).min(h_f / 2.0)
+    };
+    let fade_w = (LEFT_FADE_WIDTH * patch.scale).clamp(0.0, w_f * 0.12);
+    let mut pixels = vec![0u32; (pw * ph) as usize];
+    paint_pixels(
+        &mut pixels,
+        pw as usize,
+        ph as usize,
+        patch.bg_color,
+        patch.row_colors.as_deref(),
+        corner_r,
+        fade_w,
+        centers,
+        radius,
+        patch.active,
+        false,
+        None,
+    );
+    let iw = image.width as i32;
+    let ih = image.height as i32;
+    for sy in 0..ph {
+        let dy = patch.rect.top - origin.1 + sy;
+        if dy < 0 || dy >= ih {
+            continue;
+        }
+        let src_row = (sy * pw) as usize;
+        let dst_row = (dy as usize) * (image.width as usize) * 4;
+        for sx in 0..pw {
+            let dx = patch.rect.left - origin.0 + sx;
+            if dx < 0 || dx >= iw {
+                continue;
+            }
+            let argb = pixels[src_row + sx as usize];
+            let sa = (argb >> 24) & 0xFF;
+            if sa == 0 {
+                continue;
+            }
+            let sr = (argb >> 16) & 0xFF;
+            let sg = (argb >> 8) & 0xFF;
+            let sb = argb & 0xFF;
+            let di = dst_row + (dx as usize) * 4;
+            if sa == 255 {
+                image.bgra[di] = sb as u8;
+                image.bgra[di + 1] = sg as u8;
+                image.bgra[di + 2] = sr as u8;
+                image.bgra[di + 3] = 255;
+            } else {
+                let inv = 255 - sa;
+                image.bgra[di] = (sb + (u32::from(image.bgra[di]) * inv + 127) / 255).min(255) as u8;
+                image.bgra[di + 1] =
+                    (sg + (u32::from(image.bgra[di + 1]) * inv + 127) / 255).min(255) as u8;
+                image.bgra[di + 2] =
+                    (sr + (u32::from(image.bgra[di + 2]) * inv + 127) / 255).min(255) as u8;
+                image.bgra[di + 3] = 255;
+            }
+        }
+    }
+}
+
+/// Pins `target`'s live traffic-light overlay right above a genie `stand_in`
+/// / flight overlay while the DWM thumbnail is shown before takeoff.
+pub fn raise_for_flight(target: isize, flight_overlay: HWND) {
+    let entry = MANAGER.with_borrow_mut(|mgr| {
+        if !mgr.style.enabled {
+            return None;
+        }
+        let state = mgr.overlays.get_mut(&target)?;
+        state.flight_pinned = Some(flight_overlay);
+        state.minimizing_at.get_or_insert_with(Instant::now);
+        Some(*state)
+    });
+    let Some(state) = entry else {
+        return;
+    };
+    let below = find_non_overlay_topmost_above(flight_overlay);
+    let flags = SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW;
+    // SAFETY: `state.overlay` is owned by this UI thread.
+    unsafe {
+        let _ = SetWindowPos(state.overlay, Some(HWND_TOPMOST), 0, 0, 0, 0, flags);
+        if let Some(above) = below {
+            let _ = SetWindowPos(state.overlay, Some(above), 0, 0, 0, 0, flags);
+        }
+        if IsWindowVisible(state.overlay).as_bool() {
+            MANAGER.with_borrow_mut(|mgr| {
+                if let Some(slot) = mgr.overlays.get_mut(&target) {
+                    slot.visible = true;
+                }
+            });
+        }
+    }
+}
+
+/// Releases and hides `target`'s live overlay as the genie strips take off
+/// (the strips already have the traffic lights composited onto them).
+pub fn hide_for_flight(target: isize) {
+    let overlay = MANAGER.with_borrow_mut(|mgr| {
+        let state = mgr.overlays.get_mut(&target)?;
+        let had_pin = state.flight_pinned.take().is_some();
+        if !state.visible && !had_pin {
+            return None;
+        }
+        state.visible = false;
+        state.minimizing_at = None;
+        state.hovered = false;
+        state.pressed = None;
+        state.tracking_leave = false;
+        Some(state.overlay)
+    });
+    if let Some(overlay) = overlay {
+        hide_hwnd(overlay);
         restack_all();
     }
 }
@@ -551,6 +755,23 @@ pub fn on_zorder_change() {
 }
 
 fn restack_overlay(target: HWND, overlay: HWND) -> Option<ZOrderPlan> {
+    if let Some(flight_overlay) = MANAGER.with_borrow(|mgr| {
+        mgr.overlays
+            .get(&(target.0 as isize))
+            .and_then(|s| s.flight_pinned)
+    }) && unsafe { IsWindow(Some(flight_overlay)).as_bool() }
+    {
+        let below = find_non_overlay_topmost_above(flight_overlay);
+        let flags = SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE;
+        // SAFETY: `overlay` is owned by this UI thread.
+        unsafe {
+            let _ = SetWindowPos(overlay, Some(HWND_TOPMOST), 0, 0, 0, 0, flags);
+            if let Some(above) = below {
+                let _ = SetWindowPos(overlay, Some(above), 0, 0, 0, 0, flags);
+            }
+        }
+        return None;
+    }
     let plan = plan_zorder(target, overlay);
     if let Some(plan) = plan {
         apply_zorder_plan(target, overlay, plan);
@@ -892,7 +1113,8 @@ fn quick_check(
             state.last_sample_try = Some(now);
             let (sampled, live, profile) = sample_caption_bg_with_profile(target, state.rect, false);
             let (next, next_live) = resolve_bg(state.bg_color, state.bg_sampled, sampled, live);
-            let changed = next != state.bg_color || (live && profile.is_some());
+            let accept_profile = live && next == sampled;
+            let changed = next != state.bg_color || (accept_profile && profile.is_some());
             state.bg_color = next;
             state.bg_sampled = next_live;
             if next_live {
@@ -905,7 +1127,7 @@ fn quick_check(
                     slot.bg_cache = state.bg_cache;
                     slot.last_sample_try = state.last_sample_try;
                 }
-                if let Some(rows) = profile {
+                if accept_profile && let Some(rows) = profile {
                     mgr.row_colors.insert(target, rows);
                 }
             });
@@ -941,7 +1163,8 @@ fn run_due_resample(target: isize, style: Style) {
     }
     let (sampled, live, profile) = sample_caption_bg_with_profile(target, state.rect, false);
     let (next, next_live) = resolve_bg(state.bg_color, state.bg_sampled, sampled, live);
-    let changed = next != state.bg_color || (live && profile.is_some());
+    let accept_profile = live && next == sampled;
+    let changed = next != state.bg_color || (accept_profile && profile.is_some());
     state.bg_color = next;
     state.bg_sampled = next_live;
     if next_live {
@@ -954,7 +1177,7 @@ fn run_due_resample(target: isize, style: Style) {
             slot.bg_cache = state.bg_cache;
             slot.resample_at = None;
         }
-        if let Some(rows) = profile {
+        if accept_profile && let Some(rows) = profile {
             mgr.row_colors.insert(target, rows);
         }
     });
@@ -1100,6 +1323,7 @@ pub fn on_window_shown(hwnd: isize) {
         MANAGER.with_borrow_mut(|mgr| {
             if let Some(slot) = mgr.overlays.get_mut(&hwnd) {
                 slot.minimizing_at = None;
+                slot.flight_pinned = None;
             }
         });
     }
@@ -1157,6 +1381,10 @@ pub fn on_location_change(hwnd: isize) {
         return;
     };
     let active = hwnd == foreground;
+    if state.flight_pinned.is_some() {
+        restack_overlay(HWND(hwnd as *mut _), state.overlay);
+        return;
+    }
     // Many `EVENT_OBJECT_LOCATIONCHANGE` notifications fire without the frame
     // moving (tabs, animations, focus). Only re-measure when the frame moved.
     if state.visible
@@ -1186,6 +1414,7 @@ pub fn on_minimize_end(hwnd: isize) {
     let (tracked, style, foreground, has_overlay) = MANAGER.with_borrow_mut(|mgr| {
         if let Some(slot) = mgr.overlays.get_mut(&hwnd) {
             slot.minimizing_at = None;
+            slot.flight_pinned = None;
             slot.ineligible_syncs = 0;
             slot.resample_at = Some(hold_until);
         }
@@ -1290,8 +1519,9 @@ pub fn on_window_redraw(hwnd: isize) {
     let (sampled_bg, sampled_now, profile) = sample_caption_bg_with_profile(hwnd, state.rect, false);
     let (next_bg, sampled_live) =
         resolve_bg(state.bg_color, state.bg_sampled, sampled_bg, sampled_now);
-    if next_bg != state.bg_color || state.bg_sampled != sampled_live || (sampled_now && profile.is_some()) {
-        let color_changed = next_bg != state.bg_color || (sampled_now && profile.is_some());
+    let accept_profile = sampled_now && next_bg == sampled_bg;
+    if next_bg != state.bg_color || state.bg_sampled != sampled_live || (accept_profile && profile.is_some()) {
+        let color_changed = next_bg != state.bg_color || (accept_profile && profile.is_some());
         state.bg_color = next_bg;
         state.bg_sampled = sampled_live;
         if sampled_live {
@@ -1303,7 +1533,7 @@ pub fn on_window_redraw(hwnd: isize) {
                 slot.bg_sampled = sampled_live;
                 slot.bg_cache = state.bg_cache;
             }
-            if let Some(rows) = profile {
+            if accept_profile && let Some(rows) = profile {
                 mgr.row_colors.insert(hwnd, rows);
             }
         });
@@ -1430,6 +1660,7 @@ fn sync_target(
                 }
                 state.visible = false;
                 state.minimizing_at = None;
+                state.flight_pinned = None;
                 state.hovered = false;
                 state.pressed = None;
                 state.tracking_leave = false;
@@ -1481,6 +1712,7 @@ fn sync_target(
                 missed_syncs: 0,
                 ineligible_syncs: 0,
                 minimizing_at: None,
+                flight_pinned: None,
                 bg_cache: [None, None],
                 resample_at: (!sampled_live).then(|| Instant::now() + RESAMPLE_DELAY),
                 last_desktop_check: None,
@@ -1538,11 +1770,14 @@ fn sync_target(
         // A failed or noisy sample must never overwrite a good live color.
         let (next_bg, sampled_live) =
             resolve_bg(state.bg_color, state.bg_sampled, sampled_bg, sampled_now);
-        color_changed |= next_bg != state.bg_color || (sampled_now && profile.is_some());
+        let accept_profile = sampled_now && next_bg == sampled_bg;
+        color_changed |= next_bg != state.bg_color || (accept_profile && profile.is_some());
         state.bg_color = next_bg;
         state.bg_sampled = sampled_live;
         state.last_sample_try = Some(Instant::now());
-        new_profile = profile;
+        if accept_profile {
+            new_profile = profile;
+        }
     } else if need_sample && !state.bg_sampled {
         // While a minimize/restore animation is fading, use only this window's
         // own DWM/theme colour — never borrow another window's pixels.
@@ -1567,7 +1802,9 @@ fn sync_target(
     state.scale = geom.scale;
     state.maximized = geom.maximized;
     state.active = active;
-    state.minimizing_at = None;
+    if state.flight_pinned.is_none() {
+        state.minimizing_at = None;
+    }
 
     if !state.bg_sampled {
         request_fast_watchdog();
@@ -1580,7 +1817,9 @@ fn sync_target(
             slot.scale = state.scale;
             slot.maximized = state.maximized;
             slot.active = state.active;
-            slot.minimizing_at = None;
+            if slot.flight_pinned.is_none() {
+                slot.minimizing_at = None;
+            }
             slot.bg_color = state.bg_color;
             slot.bg_sampled = state.bg_sampled;
             slot.bg_cache = state.bg_cache;
@@ -1692,7 +1931,9 @@ fn update_target_state(target: isize, active: bool, style: Style) {
                     resolve_bg(state.bg_color, state.bg_sampled, sampled_bg, sampled_now);
                 state.bg_color = next_bg;
                 state.bg_sampled = sampled_live;
-                new_profile = profile;
+                if sampled_now && next_bg == sampled_bg {
+                    new_profile = profile;
+                }
             }
             None => {
                 state.bg_color =
@@ -1715,7 +1956,9 @@ fn update_target_state(target: isize, active: bool, style: Style) {
             resolve_bg(state.bg_color, state.bg_sampled, sampled_bg, sampled_now);
         state.bg_color = next_bg;
         state.bg_sampled = sampled_live;
-        new_profile = profile;
+        if sampled_now && next_bg == sampled_bg {
+            new_profile = profile;
+        }
     }
     state.active = active;
     if state.bg_sampled {
@@ -2374,6 +2617,47 @@ fn smooth_row_profile(mut rows: Vec<[u8; 3]>) -> Vec<[u8; 3]> {
     rows
 }
 
+/// Computes the true title-bar background colour from a vertical row profile.
+/// Pill buttons (e.g. "Restart to Update →"), avatars and icons sit in the
+/// middle of the title bar, leaving the top and bottom edge bands clean.
+fn edge_band_base_color(rows: &[[u8; 3]]) -> [u8; 3] {
+    let len = rows.len();
+    if len < 8 {
+        return median_color(rows);
+    }
+    let band = (len / 7).clamp(2, 6);
+    let top_end = (1 + band).min(len);
+    let bot_start = len.saturating_sub(1 + band);
+    let top = median_color(&rows[1..top_end]);
+    let bot = median_color(&rows[bot_start..(len - 1).max(bot_start + 1)]);
+    if color_distance(top, bot) <= MAX_ROW_DEVIATION {
+        let mut edges = Vec::with_capacity(band * 2);
+        edges.extend_from_slice(&rows[1..top_end]);
+        edges.extend_from_slice(&rows[bot_start..(len - 1).max(bot_start + 1)]);
+        return median_color(&edges);
+    }
+    // If top and bottom disagree (e.g. bottom row touched content), pick the
+    // edge closest to the overall median.
+    let overall = median_color(rows);
+    if color_distance(top, overall) <= color_distance(bot, overall) {
+        top
+    } else {
+        bot
+    }
+}
+
+/// Replaces any rows that deviate strongly from `base_bg` (such as a bright
+/// pill button or badge sitting beside the caption buttons) while preserving
+/// genuine subtle Mica/Acrylic gradients.
+fn sanitize_row_profile(mut rows: Vec<[u8; 3]>, base_bg: [u8; 3]) -> Vec<[u8; 3]> {
+    for row in &mut rows {
+        if color_distance(*row, base_bg) > MAX_ROW_DEVIATION {
+            *row = base_bg;
+        }
+    }
+    smooth_row_profile(rows)
+}
+
 /// Samples the target window's actual caption background color **and** its
 /// per-row vertical gradient profile in a single `BitBlt` where possible.
 /// Returns `(representative_rgb, sampled_live, per_row_colors)`.
@@ -2386,26 +2670,9 @@ fn sample_caption_bg_with_profile(
     let y_top = rect.top + 4.min(height.saturating_sub(1));
     let y_bot = rect.bottom - 1;
 
-    // 1. Sample the vertical column immediately to the LEFT of the overlay:
-    //    this gives an exact row-by-row match (Mica/Acrylic gradients, top
-    //    highlight, bottom edge) even when the overlay is already visible.
-    let scale = window_scale(HWND(target as *mut _)).max(0.5);
-    let left_start = rect.left - (48.0 * scale).round() as i32;
-    let left_end = rect.left - (3.0 * scale).round().max(2.0) as i32;
-    if left_end > left_start + 12 {
-        let sample_w = left_end - left_start;
-        if is_strip_on_target(target, left_start, left_end - 1, y_top)
-            && is_strip_on_target(target, left_start, left_end - 1, y_bot)
-            && let Some(rows) = sample::column_colors(left_start, rect.top, sample_w, height)
-        {
-            let smoothed = smooth_row_profile(rows);
-            let rep = smoothed[smoothed.len() / 2];
-            return (rep, true, Some(smoothed));
-        }
-    }
-
-    // 2. When the overlay is still hidden, sample directly across the native
-    //    button bar itself — dominant colour cleanly ignores thin − □ × glyphs.
+    // 1. When the overlay is still hidden, ALWAYS sample directly across the
+    //    native button bar itself first — no pill buttons, avatars, or badges
+    //    live there, and `dominant()` cleanly ignores thin − □ × glyphs.
     if allow_inside {
         let width = (rect.right - rect.left - 8).max(16);
         let strip_l = rect.left + 4;
@@ -2414,9 +2681,32 @@ fn sample_caption_bg_with_profile(
             && is_strip_on_target(target, strip_l, strip_r, y_bot)
             && let Some(rows) = sample::column_colors(strip_l, rect.top, width, height)
         {
-            let smoothed = smooth_row_profile(rows);
-            let rep = median_color(&smoothed);
-            return (rep, true, Some(smoothed));
+            let base = edge_band_base_color(&rows);
+            let clean = sanitize_row_profile(rows, base);
+            return (base, true, Some(clean));
+        }
+    }
+
+    // 2. When the overlay is visible, sample a WIDE strip to the left first so
+    //    a pill button like "Restart to Update →" next to Minimize cannot
+    //    dominate the strip, then narrow only if the wide strip is obstructed.
+    let scale = window_scale(HWND(target as *mut _)).max(0.5);
+    let visible_left = tracker::visible_rect(target)
+        .map_or(rect.left - (240.0 * scale).round() as i32, |r| r.left + 8);
+    let end = rect.left - (3.0 * scale).round().max(2.0) as i32;
+    for logical_w in [220.0_f32, 120.0, 48.0] {
+        let start = (rect.left - (logical_w * scale).round() as i32).max(visible_left);
+        if end <= start + 12 {
+            continue;
+        }
+        let sample_w = end - start;
+        if is_strip_on_target(target, start, end - 1, y_top)
+            && is_strip_on_target(target, start, end - 1, y_bot)
+            && let Some(rows) = sample::column_colors(start, rect.top, sample_w, height)
+        {
+            let base = edge_band_base_color(&rows);
+            let clean = sanitize_row_profile(rows, base);
+            return (base, true, Some(clean));
         }
     }
 
@@ -3007,6 +3297,10 @@ unsafe extern "system" fn overlay_wndproc(
             if let Some((state, style, action)) = outcome {
                 render_overlay(&state, style);
                 if let Some((target, control)) = action {
+                    MANAGER.with_borrow_mut(|mgr| {
+                        mgr.burst_until = Some(Instant::now() + CLICK_BURST);
+                    });
+                    request_fast_watchdog();
                     match control {
                         WindowControl::Close => {
                             let _ = tracker::request_close_window(target);
@@ -3124,6 +3418,21 @@ mod tests {
     }
 
     #[test]
+    fn edge_band_and_sanitize_ignore_bright_titlebar_pill_button() {
+        let dark = [24, 24, 24];
+        let blue = [0, 122, 204];
+        let mut rows = vec![dark; 36];
+        // Simulate a tall bright-blue "Restart to Update ->" pill in the middle.
+        for row in &mut rows[8..28] {
+            *row = blue;
+        }
+        let base = edge_band_base_color(&rows);
+        assert_eq!(base, dark);
+        let clean = sanitize_row_profile(rows, base);
+        assert!(clean.iter().all(|&c| c == dark));
+    }
+
+    #[test]
     fn caption_colour_slots_keep_active_and_inactive_apart() {
         assert_ne!(bg_slot(true), bg_slot(false));
         let mut cache: [Option<[u8; 3]>; 2] = [None, None];
@@ -3226,5 +3535,40 @@ mod tests {
         assert!(!should_hide_minimizing(false, Duration::from_millis(40)));
         assert!(should_hide_minimizing(true, Duration::from_millis(0)));
         assert!(should_hide_minimizing(false, MINIMIZE_HIDE_TIMEOUT));
+    }
+
+    #[test]
+    fn paint_patch_onto_image_draws_opaque_traffic_lights_at_target_rect() {
+        let patch = CapturePatch {
+            rect: RECT {
+                left: 100,
+                top: 10,
+                right: 238,
+                bottom: 42,
+            },
+            scale: 1.0,
+            maximized: true,
+            active: true,
+            bg_color: [24, 24, 24],
+            row_colors: None,
+            style: Style {
+                enabled: true,
+                diameter: 12,
+                spacing: 8,
+            },
+        };
+        let mut image = IconImage {
+            width: 240,
+            height: 60,
+            bgra: vec![255; 240 * 60 * 4],
+        };
+        paint_patch_onto_image(&patch, &mut image, (0, 0));
+        // Inside the right-side traffic-light strip (past the 2px fade), native
+        // white pixels are replaced by the dark patch background.
+        let idx = (20 * 240 + 120) * 4;
+        assert_eq!(&image.bgra[idx..idx + 4], &[24, 24, 24, 255]);
+        // Pixels outside the patch rect remain untouched.
+        let outside = (20 * 240 + 10) * 4;
+        assert_eq!(&image.bgra[outside..outside + 4], &[255, 255, 255, 255]);
     }
 }

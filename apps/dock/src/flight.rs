@@ -806,6 +806,12 @@ impl Flight {
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
             );
         }
+        // Keep the live traffic-light overlay pinned above `stand` / `overlay`
+        // while the DWM thumbnail covers the window before takeoff, and snapshot
+        // the patch so the capture worker bakes it into both the minimize flight
+        // and the saved restore snapshot.
+        let traffic_patch = crate::window_traffic_lights::capture_patch(hwnd);
+        crate::window_traffic_lights::raise_for_flight(hwnd, overlay);
         // The genie copies the window, not the desktop around its borders.
         let visible = intersect(visible, shown);
         // Copying the screen takes 30-80 ms however small the rectangle, so it
@@ -821,7 +827,16 @@ impl Flight {
                 unsafe {
                     let _ = DwmFlush();
                 }
-                let image = screen::capture(visible).map(|image| Arc::new(turn.image(image)));
+                let image = screen::capture(visible).map(|mut image| {
+                    if let Some(patch) = &traffic_patch {
+                        crate::window_traffic_lights::paint_patch_onto_image(
+                            patch,
+                            &mut image,
+                            (visible.left, visible.top),
+                        );
+                    }
+                    Arc::new(turn.image(image))
+                });
                 drop(capture_permit);
                 let _ = sender.send(image.as_ref().map(|image| Captured {
                     restore: halved(image),
@@ -831,6 +846,7 @@ impl Flight {
                 let _ = packed.send(image.and_then(|image| sharp::pack(&image)));
             });
         if capture.is_err() {
+            crate::window_traffic_lights::hide_for_flight(hwnd);
             // SAFETY: These resources were created for this failed flight.
             unsafe {
                 let _ = DwmUnregisterThumbnail(thumbnail);
@@ -1026,6 +1042,9 @@ impl Flight {
                 if let Some(stand) = self.stand.take() {
                     stand.end();
                 }
+                // The flying strips now carry the composited traffic lights:
+                // release and hide the live overlay for the rest of the flight.
+                crate::window_traffic_lights::hide_for_flight(self.hwnd);
                 let Ok(()) = launch(gfx, &self.genie, drive, false, self.seconds) else {
                     return false;
                 };
@@ -1254,6 +1273,11 @@ fn activation_is_current(
 
 impl Drop for Flight {
     fn drop(&mut self) {
+        if self.restoring {
+            crate::window_traffic_lights::on_window_shown(self.hwnd);
+        } else {
+            crate::window_traffic_lights::hide_for_flight(self.hwnd);
+        }
         // SAFETY: The handles were created in `start` or `restore` and are
         // released once.
         unsafe {
