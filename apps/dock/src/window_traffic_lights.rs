@@ -1509,18 +1509,14 @@ pub fn on_minimize_start(hwnd: isize) {
         if !state.visible {
             return None;
         }
-        if already_gone {
-            debug_log(&format!("hidden by minimize start {hwnd:#x} (already gone)"));
-            state.visible = false;
-            state.minimizing_at = None;
-            state.hovered = false;
-            state.pressed = None;
-            state.tracking_leave = false;
-            Some(state.overlay)
-        } else {
-            state.minimizing_at = Some(Instant::now());
-            None
-        }
+        // Even when the window is already iconic the overlay is NOT hidden
+        // here: the dock starts the genie flight right after this call, and a
+        // flight needs the live overlay still up so it can pin it above the
+        // stand-in. `click_proc` hides it on its next tick (20 ms) unless a
+        // flight pinned it meanwhile.
+        let _ = already_gone;
+        state.minimizing_at = Some(Instant::now());
+        None
     });
     if let Some(overlay) = overlay_to_hide {
         hide_hwnd(overlay);
@@ -1651,6 +1647,19 @@ fn sync_target(
     fast_path: bool,
     force_desktop_check: bool,
 ) {
+    // A minimize flight owns this overlay until `hide_for_flight` / `Flight::drop`:
+    // the dock's own window list already reports the window as minimized and
+    // the window is cloaked/not visible, and either would make this pass hide
+    // the overlay (and drop its pin) while the stand-in thumbnail, with the
+    // native caption buttons, is still on screen. This is what made large
+    // (maximized) windows flash the native buttons on minimize.
+    if MANAGER.with_borrow(|mgr| {
+        mgr.overlays
+            .get(&target)
+            .is_some_and(|s| s.flight_pinned.is_some())
+    }) {
+        return;
+    }
     // Don't carry a restored height into maximized mode (or vice versa), or
     // the old caption height biases the new layout measurement.
     let target_hwnd_pre = HWND(target as *mut _);
@@ -1807,9 +1816,14 @@ fn sync_target(
         // sample below confirms (or corrects) it afterwards.
         match state.bg_cache[bg_slot(active)] {
             Some(cached) => {
-                color_changed = cached != state.bg_color;
                 state.bg_color = cached;
                 state.bg_sampled = true;
+                // The per-row profile belongs to the OTHER state's colour and
+                // would be painted over `bg_color`.
+                MANAGER.with_borrow_mut(|mgr| {
+                    mgr.row_colors.remove(&target);
+                });
+                color_changed = true;
             }
             None => need_sample = true,
         }
@@ -2640,10 +2654,10 @@ fn is_point_on_target(target: isize, x: i32, y: i32) -> bool {
 }
 
 fn is_strip_on_target(target: isize, left: i32, right: i32, y: i32) -> bool {
-    let mid = left + (right - left) / 2;
-    is_point_on_target(target, left, y)
-        && is_point_on_target(target, mid, y)
-        && is_point_on_target(target, right, y)
+    // Five points, not three: another window's edge between two probes used
+    // to slip through and its pixels were sampled as this window's colour.
+    let span = right - left;
+    (0..=4).all(|i| is_point_on_target(target, left + span * i / 4, y))
 }
 
 /// Smooths isolated outlier rows (e.g. a thin glyph/icon crossing the sampled
@@ -2712,6 +2726,42 @@ fn sanitize_row_profile(mut rows: Vec<[u8; 3]>, base_bg: [u8; 3]) -> Vec<[u8; 3]
     smooth_row_profile(rows)
 }
 
+/// Copies a strip of the screen only when it belongs to `target` both BEFORE
+/// and AFTER the copy. Checking only before left a window in which another
+/// window (or a flying copy of a minimized one) appeared between the check
+/// and the `BitBlt`: its pixels were then taken as this window's caption
+/// colour and, being "live", survived every later fallback.
+/// Also refuses while any genie flight is on screen.
+fn sample_verified_strip(
+    target: isize,
+    left: i32,
+    right: i32,
+    y_top: i32,
+    y_bot: i32,
+    top: i32,
+    height: i32,
+) -> Option<Vec<[u8; 3]>> {
+    if MANAGER.with_borrow(|mgr| mgr.active_flights > 0) {
+        return None;
+    }
+    let on_target = || {
+        is_strip_on_target(target, left, right, y_top)
+            && is_strip_on_target(target, left, right, y_bot)
+    };
+    if !on_target() {
+        return None;
+    }
+    let width = right - left + 1;
+    let rows = sample::column_colors(left, top, width, height)?;
+    if !on_target() || MANAGER.with_borrow(|mgr| mgr.active_flights > 0) {
+        debug_log(&format!(
+            "sample discarded (window covered during copy) {target:#x}"
+        ));
+        return None;
+    }
+    Some(rows)
+}
+
 /// Samples the target window's actual caption background color **and** its
 /// per-row vertical gradient profile in a single `BitBlt` where possible.
 /// Returns `(representative_rgb, sampled_live, per_row_colors)`.
@@ -2731,9 +2781,8 @@ fn sample_caption_bg_with_profile(
         let width = (rect.right - rect.left - 8).max(16);
         let strip_l = rect.left + 4;
         let strip_r = strip_l + width - 1;
-        if is_strip_on_target(target, strip_l, strip_r, y_top)
-            && is_strip_on_target(target, strip_l, strip_r, y_bot)
-            && let Some(rows) = sample::column_colors(strip_l, rect.top, width, height)
+        if let Some(rows) =
+            sample_verified_strip(target, strip_l, strip_r, y_top, y_bot, rect.top, height)
         {
             let base = edge_band_base_color(&rows);
             let clean = sanitize_row_profile(rows, base);
@@ -2754,9 +2803,9 @@ fn sample_caption_bg_with_profile(
             continue;
         }
         let sample_w = end - start;
-        if is_strip_on_target(target, start, end - 1, y_top)
-            && is_strip_on_target(target, start, end - 1, y_bot)
-            && let Some(rows) = sample::column_colors(start, rect.top, sample_w, height)
+        let _ = sample_w;
+        if let Some(rows) =
+            sample_verified_strip(target, start, end - 1, y_top, y_bot, rect.top, height)
         {
             let base = edge_band_base_color(&rows);
             let clean = sanitize_row_profile(rows, base);

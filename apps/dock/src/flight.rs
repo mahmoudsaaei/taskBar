@@ -774,7 +774,14 @@ impl Flight {
             }
             shown
         };
+        // The stand-in shows the window WITH its native caption buttons. Keep
+        // the live traffic-light overlay above it from this very moment: until
+        // now it was only raised after the Composition overlay was built,
+        // which takes noticeably longer for a large (maximized) window and
+        // let the native buttons show in between.
+        crate::window_traffic_lights::raise_for_flight(hwnd, stand);
         let Some((overlay, target, root)) = create_overlay(gfx, screen) else {
+            crate::window_traffic_lights::hide_for_flight(hwnd);
             // SAFETY: Our own thumbnail, released once on failure.
             unsafe {
                 let _ = DwmUnregisterThumbnail(thumbnail);
@@ -783,6 +790,7 @@ impl Flight {
             return None;
         };
         if turn.apply(&root).is_err() {
+            crate::window_traffic_lights::hide_for_flight(hwnd);
             // SAFETY: Our own thumbnail and overlay, released once on failure.
             unsafe {
                 let _ = DwmUnregisterThumbnail(thumbnail);
