@@ -32,7 +32,7 @@ use windows::{
         Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM},
         Graphics::{
             Dwm::{
-                DWMWA_CAPTION_COLOR, DWMWA_CLOAKED, DWMWA_USE_IMMERSIVE_DARK_MODE,
+                DWMWA_CAPTION_BUTTON_BOUNDS, DWMWA_CAPTION_COLOR, DWMWA_CLOAKED, DWMWA_USE_IMMERSIVE_DARK_MODE,
                 DwmGetWindowAttribute,
             },
             Gdi::{
@@ -2302,6 +2302,14 @@ const HTCLOSE: usize = 20;
 /// Asks `hwnd` what is at the screen point `(x, y)`. `Some(true)` when it is
 /// one of the three caption buttons, `None` when the window did not answer.
 fn caption_button_at(hwnd: HWND, x: i32, y: i32) -> Option<bool> {
+    Some(matches!(
+        caption_hit_code(hwnd, x, y)?,
+        HTMINBUTTON | HTMAXBUTTON | HTCLOSE
+    ))
+}
+
+/// The raw `WM_NCHITTEST` answer of `hwnd` at a screen point.
+fn caption_hit_code(hwnd: HWND, x: i32, y: i32) -> Option<usize> {
     let lparam = LPARAM(((u32::from(y as i16 as u16) << 16) | u32::from(x as i16 as u16)) as isize);
     let mut result = 0usize;
     // SAFETY: Short-timeout hit-test query; `SMTO_ABORTIFHUNG` keeps a hung
@@ -2320,7 +2328,7 @@ fn caption_button_at(hwnd: HWND, x: i32, y: i32) -> Option<bool> {
     if ok.0 == 0 {
         return None;
     }
-    Some(matches!(result, HTMINBUTTON | HTMAXBUTTON | HTCLOSE))
+    Some(result)
 }
 
 /// The real height of the caption-button column: how far down the window
@@ -2361,6 +2369,68 @@ fn probe_caption_height(hwnd: HWND, visible: RECT, scale: f32) -> Option<i32> {
     let min_h = (MIN_CAPTION_HEIGHT * scale).round() as i32;
     let max_h = (MAX_CAPTION_HEIGHT * scale).round() as i32;
     (min_h..=max_h).contains(&height).then_some(height)
+}
+
+/// Height of the system's caption-button area (`DWMWA_CAPTION_BUTTON_BOUNDS`,
+/// relative to the window's top edge): the second source when the window does
+/// not answer the hit-test probe, e.g. File Explorer whose buttons DWM draws.
+fn dwm_caption_height(hwnd: HWND, scale: f32) -> Option<i32> {
+    let mut bounds = RECT::default();
+    // SAFETY: Read-only DWM attribute query into a RECT.
+    let ok = unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CAPTION_BUTTON_BOUNDS,
+            (&raw mut bounds).cast(),
+            size_of::<RECT>() as u32,
+        )
+    };
+    if ok.is_err() {
+        return None;
+    }
+    let height = bounds.bottom;
+    let min_h = (MIN_CAPTION_HEIGHT * scale).round() as i32;
+    let max_h = (MAX_CAPTION_HEIGHT * scale).round() as i32;
+    (bounds.right > bounds.left && (min_h..=max_h).contains(&height)).then_some(height)
+}
+
+thread_local! {
+    static DIAGNOSED: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
+}
+
+/// Once per window class, writes to the log what the window answers to
+/// `WM_NCHITTEST` down the Close-button column and what DWM reports, so a
+/// class that defeats the probe can be understood instead of guessed.
+fn diagnose_caption(hwnd: HWND, class: &str, visible: RECT, scale: f32) {
+    if !DIAGNOSED.with_borrow_mut(|seen| seen.insert(class.to_owned())) {
+        return;
+    }
+    let x = visible.right - (23.0 * scale).round() as i32;
+    let codes: Vec<String> = (0..12)
+        .map(|k| {
+            let y = visible.top + (k as f32 * 6.0 * scale).round() as i32;
+            match caption_hit_code(hwnd, x, y) {
+                Some(code) => format!("{}:{code}", y - visible.top),
+                None => format!("{}:timeout", y - visible.top),
+            }
+        })
+        .collect();
+    let mut bounds = RECT::default();
+    // SAFETY: Read-only DWM attribute query into a RECT.
+    let dwm = unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CAPTION_BUTTON_BOUNDS,
+            (&raw mut bounds).cast(),
+            size_of::<RECT>() as u32,
+        )
+    };
+    debug_log(&format!(
+        "caption probe DIAGNOSTIC class={class} scale={scale:.2} x={x} hit(y-offset:code)=[{}] dwm_bounds={:?} ({:?})",
+        codes.join(" "),
+        bounds,
+        dwm.is_ok()
+    ));
 }
 
 /// What asking a window for its caption buttons gave.
@@ -2604,11 +2674,17 @@ fn fallback_buttons_rect(
     // Trust a clean pixel-detected edge directly across the full caption range
     // so apps with taller/shorter tab strips neither overhang nor expose the
     // native hover strip beneath the overlay.
-    let height = if let Some(h) = probe_caption_height(hwnd, visible, scale) {
+    let probed = probe_caption_height(hwnd, visible, scale)
+        .map(|h| (h, "hit-test"))
+        .or_else(|| dwm_caption_height(hwnd, scale).map(|h| (h, "dwm-bounds")));
+    if probed.is_none() {
+        diagnose_caption(hwnd, class, visible, scale);
+    }
+    let height = if let Some((h, source)) = probed {
         // `h` runs from the frame's top edge to the last button row (inclusive).
         let height = (h + 1 - top_pad).max(1);
         if prev_height != Some(height) {
-            debug_log(&format!("caption height from hit-test: {height} (class={class})"));
+            debug_log(&format!("caption height from {source}: {height} (class={class})"));
         }
         height
     } else {
