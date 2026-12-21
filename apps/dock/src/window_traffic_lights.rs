@@ -2057,10 +2057,13 @@ fn update_target_state(target: isize, active: bool, style: Style) {
                     new_profile = profile;
                 }
             }
+            // Sampling is paused (a flight is running): keep the live colour
+            // already on screen. Replacing it with the theme fallback flashed
+            // a dark box on a light window, then corrected it.
+            None if state.bg_sampled => {}
             None => {
                 state.bg_color =
                     dwm_caption_color(target).unwrap_or_else(|| fallback_caption_bg(target));
-                state.bg_sampled = false;
             }
         }
         state.resample_at = Some(
@@ -2083,7 +2086,7 @@ fn update_target_state(target: isize, active: bool, style: Style) {
         }
     }
     state.active = active;
-    if state.bg_sampled {
+    if state.bg_sampled && can_sample {
         state.bg_cache[bg_slot(active)] = Some(state.bg_color);
     }
     let color_changed = state.bg_color != before || new_profile.is_some();
@@ -2710,7 +2713,7 @@ fn fallback_buttons_rect(
     prev_height: Option<i32>,
 ) -> RECT {
     let height_logical = match class {
-        "CabinetWClass" => if maximized { 42.0 } else { 48.0 },
+        "CabinetWClass" => if maximized { 40.0 } else { 48.0 },
         "Chrome_WidgetWin_1" | "MozillaWindowClass" => if maximized { 34.0 } else { 40.0 },
         "CASCADIA_HOSTING_WINDOW_CLASS" => if maximized { 36.0 } else { 40.0 },
         "ApplicationFrameWindow" => DEFAULT_CAPTION_HEIGHT,

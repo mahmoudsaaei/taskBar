@@ -767,19 +767,17 @@ impl Flight {
                 fSourceClientAreaOnly: false.into(),
                 ..Default::default()
             };
-            let _ = DwmUpdateThumbnailProperties(thumbnail, &properties);
             // A waiting host is already up (and stacked just under `behind`).
             if !on_screen {
                 let _ = show_overlay(stand, behind);
             }
+            // The thumbnail is still invisible here. It shows the window WITH
+            // its native caption buttons, so the live traffic lights go above
+            // the host before it appears, not after.
+            crate::window_traffic_lights::raise_for_flight(hwnd, stand);
+            let _ = DwmUpdateThumbnailProperties(thumbnail, &properties);
             shown
         };
-        // The stand-in shows the window WITH its native caption buttons. Keep
-        // the live traffic-light overlay above it from this very moment: until
-        // now it was only raised after the Composition overlay was built,
-        // which takes noticeably longer for a large (maximized) window and
-        // let the native buttons show in between.
-        crate::window_traffic_lights::raise_for_flight(hwnd, stand);
         let Some((overlay, target, root)) = create_overlay(gfx, screen) else {
             crate::window_traffic_lights::hide_for_flight(hwnd);
             // SAFETY: Our own thumbnail, released once on failure.
