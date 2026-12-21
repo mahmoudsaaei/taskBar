@@ -2034,6 +2034,12 @@ fn update_target_state(target: isize, active: bool, style: Style) {
         sync_target(target, false, active, style, true, false);
         return;
     }
+    // The flight's snapshot already has this overlay's colour baked in. Losing
+    // focus mid-minimize must not repaint it with the inactive colour.
+    if state.flight_pinned.is_some() {
+        restack_overlay(HWND(target as *mut _), state.overlay);
+        return;
+    }
     let active_changed = state.active != active;
     let before = state.bg_color;
     let can_sample = sampling_allowed();
@@ -2712,8 +2718,25 @@ fn fallback_buttons_rect(
     maximized: bool,
     prev_height: Option<i32>,
 ) -> RECT {
+    let mut visible = visible;
+    if maximized {
+        // Mid-maximize the frame can start above the work area, which measured
+        // the caption 11 px too tall for a moment (72, then 61).
+        let mut info = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: Read-only monitor query with a sized output struct.
+        let found = unsafe {
+            let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            GetMonitorInfoW(monitor, &mut info).as_bool()
+        };
+        if found {
+            visible.top = visible.top.max(info.rcWork.top);
+        }
+    }
     let height_logical = match class {
-        "CabinetWClass" => if maximized { 40.0 } else { 48.0 },
+        "CabinetWClass" => 40.0,
         "Chrome_WidgetWin_1" | "MozillaWindowClass" => if maximized { 34.0 } else { 40.0 },
         "CASCADIA_HOSTING_WINDOW_CLASS" => if maximized { 36.0 } else { 40.0 },
         "ApplicationFrameWindow" => DEFAULT_CAPTION_HEIGHT,
@@ -2766,7 +2789,12 @@ fn fallback_buttons_rect(
         // 44 px under a 60 px title bar), so never go below the class default.
         .or_else(|| {
             dwm_caption_height(hwnd, scale)
-                .map(|h| (h.max(fallback_h + top_pad - 1), "dwm-bounds"))
+                .map(|h| {
+                    let floor = fallback_h + top_pad - 1;
+                    // Explorer's DWM bounds overshoot (72 px over a 60 px bar).
+                    let h = if class == "CabinetWClass" { floor } else { h.max(floor) };
+                    (h, "dwm-bounds")
+                })
         });
     if probed.is_none() {
         diagnose_caption(hwnd, class, visible, scale);
