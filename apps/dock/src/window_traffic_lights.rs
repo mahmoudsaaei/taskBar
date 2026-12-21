@@ -159,6 +159,10 @@ const UNSAMPLE_RETRY_INTERVAL: Duration = Duration::from_millis(150);
 /// again for this long.
 const REJECT_TTL: Duration = Duration::from_secs(1);
 
+/// How often, and how many times, a failed caption height probe is retried.
+const PROBE_RETRY_INTERVAL: Duration = Duration::from_millis(300);
+const PROBE_RETRIES: u8 = 6;
+
 /// Left-to-right display order matching Windows muscle memory and the design:
 /// Green (Maximize/Restore), Yellow (Minimize), Red (Close).
 const BUTTON_ORDER: [WindowControl; 3] = [
@@ -365,6 +369,7 @@ pub fn on_desktop_visibility_changed() {
 
 thread_local! {
     static MANAGER: RefCell<Manager> = RefCell::new(Manager::default());
+    static TRAILING_RESTACK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Updates the enabled state and button geometry from config.
@@ -791,22 +796,46 @@ fn restack_all() {
 /// event (for example when minimizing a window reveals another one underneath).
 pub fn on_zorder_change() {
     let should_run = MANAGER.with_borrow_mut(|mgr| {
-        if !mgr.style.enabled || mgr.busy {
-            return false;
+        if !mgr.style.enabled {
+            return None;
         }
         let now = Instant::now();
-        if mgr
-            .last_reorder_restack
-            .is_some_and(|last| now.duration_since(last) < REORDER_RESTACK_INTERVAL)
+        if mgr.busy
+            || mgr
+                .last_reorder_restack
+                .is_some_and(|last| now.duration_since(last) < REORDER_RESTACK_INTERVAL)
         {
-            return false;
+            return Some(false);
         }
         mgr.last_reorder_restack = Some(now);
-        true
+        Some(true)
     });
-    if should_run {
-        restack_all();
+    match should_run {
+        Some(true) => restack_all(),
+        // Dropping the last event of a burst left the overlay under its
+        // window until the next watchdog pass (up to 500 ms).
+        Some(false) => schedule_trailing_restack(),
+        None => {}
     }
+}
+
+/// One pending one-shot restack at a time.
+fn schedule_trailing_restack() {
+    if TRAILING_RESTACK.get() != 0 {
+        return;
+    }
+    // SAFETY: A thread timer on the UI thread, killed by its own callback.
+    let id = unsafe { SetTimer(None, 0, 20, Some(trailing_restack_proc)) };
+    TRAILING_RESTACK.set(id);
+}
+
+unsafe extern "system" fn trailing_restack_proc(_: HWND, _: u32, id: usize, _: u32) {
+    // SAFETY: Kills the timer that is calling us.
+    unsafe {
+        let _ = KillTimer(None, id);
+    }
+    TRAILING_RESTACK.set(0);
+    restack_all();
 }
 
 fn restack_overlay(target: HWND, overlay: HWND) -> Option<ZOrderPlan> {
@@ -1150,6 +1179,10 @@ fn quick_check(
         return false;
     };
     if !same_rect(frame, state.frame) || !matches!(eligibility(target, true), Eligibility::Yes) {
+        return false;
+    }
+    if probe_retry_due(target, state.maximized, state.scale) {
+        // Never measured by hit-test: the full path asks the window again.
         return false;
     }
     // SAFETY: Read-only visibility query on an overlay owned by this thread.
@@ -1505,6 +1538,7 @@ pub fn on_minimize_start(hwnd: isize) {
             || !IsWindowVisible(target_hwnd).as_bool()
             || is_cloaked(target_hwnd)
     };
+    debug_log(&format!("minimize start {hwnd:#x} (gone={already_gone})"));
     let overlay_to_hide = MANAGER.with_borrow_mut(|mgr| {
         for (&other, slot) in mgr.overlays.iter_mut() {
             if other != hwnd && slot.visible {
@@ -1543,6 +1577,7 @@ pub fn on_minimize_start(hwnd: isize) {
 /// Immediately destroys the overlay for a closed window.
 pub fn on_window_destroyed(hwnd: isize) {
     PROBE_CACHE.with_borrow_mut(|cache| cache.retain(|key, _| key.0 != hwnd));
+    PROBE_TRIES.with_borrow_mut(|tries| tries.retain(|key, _| key.0 != hwnd));
     LAST_SAMPLE.with_borrow_mut(|last| {
         last.remove(&hwnd);
     });
@@ -2221,7 +2256,11 @@ fn debug_log(line: &str) {
         .append(true)
         .open(path)
     {
-        let _ = writeln!(file, "{line}");
+        // Milliseconds, to see how long an overlay stays hidden.
+        let ms = std::time::UNIX_EPOCH
+            .elapsed()
+            .map_or(0, |elapsed| elapsed.as_millis());
+        let _ = writeln!(file, "{ms} {line}");
     }
 }
 
@@ -2325,7 +2364,7 @@ fn caption_hit_code(hwnd: HWND, x: i32, y: i32) -> Option<usize> {
             WPARAM(0),
             lparam,
             SMTO_ABORTIFHUNG | SMTO_BLOCK,
-            10,
+            25,
             Some(&mut result),
         )
     };
@@ -2399,6 +2438,8 @@ fn dwm_caption_height(hwnd: HWND, scale: f32) -> Option<i32> {
 }
 
 thread_local! {
+    static PROBE_TRIES: RefCell<HashMap<(isize, bool), (u8, Instant)>> =
+        RefCell::new(HashMap::new());
     static DIAGNOSED: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
     /// Last hit-test measured caption height per (window, maximized, scale%).
     /// The probe sometimes gets no answer (a busy window, a DWM animation); the
@@ -2407,6 +2448,25 @@ thread_local! {
     static PROBE_CACHE: RefCell<HashMap<(isize, bool, i32), i32>> = RefCell::new(HashMap::new());
     /// Last colour logged per window, so the log shows where a wrong one came from.
     static LAST_SAMPLE: RefCell<HashMap<isize, ([u8; 3], bool)>> = RefCell::new(HashMap::new());
+}
+
+/// Whether a window that never answered the height probe should be asked
+/// again: at most `PROBE_RETRIES` times, `PROBE_RETRY_INTERVAL` apart.
+fn probe_retry_due(target: isize, maximized: bool, scale: f32) -> bool {
+    let key = (target, maximized, (scale * 100.0).round() as i32);
+    if PROBE_CACHE.with_borrow(|cache| cache.contains_key(&key)) {
+        return false;
+    }
+    PROBE_TRIES.with_borrow_mut(|tries| {
+        let now = Instant::now();
+        let (count, last) = tries.entry((target, maximized)).or_insert((0, now));
+        if *count >= PROBE_RETRIES || now.duration_since(*last) < PROBE_RETRY_INTERVAL {
+            return false;
+        }
+        *count += 1;
+        *last = now;
+        true
+    })
 }
 
 /// Once per window class, writes to the log what the window answers to
@@ -2699,7 +2759,12 @@ fn fallback_buttons_rect(
                 .with_borrow(|cache| cache.get(&cache_key).copied())
                 .map(|h| (h, "hit-test (cached)"))
         })
-        .or_else(|| dwm_caption_height(hwnd, scale).map(|h| (h, "dwm-bounds")));
+        // DWM's bounds can be shorter than what the app really draws (Terminal:
+        // 44 px under a 60 px title bar), so never go below the class default.
+        .or_else(|| {
+            dwm_caption_height(hwnd, scale)
+                .map(|h| (h.max(fallback_h + top_pad - 1), "dwm-bounds"))
+        });
     if probed.is_none() {
         diagnose_caption(hwnd, class, visible, scale);
     }
@@ -2725,6 +2790,8 @@ fn fallback_buttons_rect(
         )
         .or(prev_height)
         .unwrap_or(fallback_h)
+        // The pixel scan can stop early (36 px under a 51 px caption).
+        .max(fallback_h)
     };
     RECT {
         left,
