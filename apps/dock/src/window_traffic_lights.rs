@@ -648,6 +648,7 @@ pub fn paint_patch_onto_image(patch: &CapturePatch, image: &mut IconImage, origi
 /// Pins `target`'s live traffic-light overlay right above a genie `stand_in`
 /// / flight overlay while the DWM thumbnail is shown before takeoff.
 pub fn raise_for_flight(target: isize, flight_overlay: HWND) {
+    debug_log(&format!("raise_for_flight {target:#x} above {flight_overlay:?}"));
     let entry = MANAGER.with_borrow_mut(|mgr| {
         if !mgr.style.enabled {
             return None;
@@ -695,6 +696,7 @@ pub fn hide_for_flight(target: isize) {
         Some(state.overlay)
     });
     if let Some(overlay) = overlay {
+        debug_log(&format!("hide_for_flight {target:#x}"));
         hide_hwnd(overlay);
         restack_all();
     }
@@ -888,11 +890,12 @@ fn apply_zorder_plan(target: HWND, overlay: HWND, plan: ZOrderPlan) {
                         ));
                     }
                 }
-                debug_log(&format!(
-                    "promoted {:#x} overlay to bottom of topmost band (below={below_topmost:?}, ok={})",
-                    target.0 as isize,
-                    plan_zorder(target, overlay).is_none()
-                ));
+                if plan_zorder(target, overlay).is_some() {
+                    debug_log(&format!(
+                        "promote FAILED {:#x} (below={below_topmost:?})",
+                        target.0 as isize
+                    ));
+                }
             }
         }
         ZOrderPlan::Topmost { prev } => {
@@ -2453,6 +2456,17 @@ fn detect_caption_height(
     detected
 }
 
+/// True when every row of a sampled strip is (nearly) the same colour, i.e.
+/// the strip holds only the bare title bar. Subtle gradients stay below
+/// `MAX_ROW_DEVIATION`.
+fn rows_are_uniform(rows: &[[u8; 3]]) -> bool {
+    if rows.len() < 3 {
+        return false;
+    }
+    let mid = median_color(rows);
+    rows.iter().all(|&row| color_distance(row, mid) <= MAX_ROW_DEVIATION)
+}
+
 fn median_color(colors: &[[u8; 3]]) -> [u8; 3] {
     let mut rs: Vec<u8> = colors.iter().map(|c| c[0]).collect();
     let mut gs: Vec<u8> = colors.iter().map(|c| c[1]).collect();
@@ -2580,6 +2594,16 @@ fn plan_zorder(target: HWND, overlay: HWND) -> Option<ZOrderPlan> {
                 // (whether in the non-topmost band or at the bottom of topmost).
                 return None;
             }
+            // Another window's overlay is never an obstacle for this one. All
+            // overlays that live at the bottom of the topmost band used to
+            // fight for "first above the target": only one of them can be it,
+            // so every other overlay re-promoted itself on every restack
+            // (`promoted ... ok=false` x hundreds in the log), flickered, and
+            // lost to the window it had just been raised above on a click.
+            if is_our_overlay(prev) {
+                cursor = GetWindow(prev, GW_HWNDPREV);
+                continue;
+            }
             // Ignore hidden or DWM-cloaked helper windows so we never pin under one.
             if IsWindowVisible(prev).as_bool() && !is_cloaked(prev) {
                 let prev_topmost = is_topmost(prev);
@@ -2704,14 +2728,13 @@ fn edge_band_base_color(rows: &[[u8; 3]]) -> [u8; 3] {
         edges.extend_from_slice(&rows[bot_start..(len - 1).max(bot_start + 1)]);
         return median_color(&edges);
     }
-    // If top and bottom disagree (e.g. bottom row touched content), pick the
-    // edge closest to the overall median.
-    let overall = median_color(rows);
-    if color_distance(top, overall) <= color_distance(bot, overall) {
-        top
-    } else {
-        bot
-    }
+    // Top and bottom disagree: one of them touched content. Always trust the
+    // TOP. Title bars have padding above their widgets, whereas a pill button
+    // ("Restart to Update"), tab or separator commonly reaches the bottom row.
+    // The old rule chose the edge closest to the overall median, and when such
+    // a pill covers most rows the median IS the pill colour: the whole overlay
+    // was then painted VS Code blue.
+    top
 }
 
 /// Replaces any rows that deviate strongly from `base_bg` (such as a bright
@@ -2797,17 +2820,28 @@ fn sample_caption_bg_with_profile(
     let visible_left = tracker::visible_rect(target)
         .map_or(rect.left - (240.0 * scale).round() as i32, |r| r.left + 8);
     let end = rect.left - (3.0 * scale).round().max(2.0) as i32;
-    for logical_w in [220.0_f32, 120.0, 48.0] {
+    // Narrow strips first: right next to the buttons there is normally only
+    // the bare title bar. A wide strip can be dominated (row by row) by a
+    // pill like "Restart to Update" that is wider than the empty gap, which
+    // turned the whole overlay blue. A narrow strip is accepted only when it
+    // is uniform (no pill, icon or tab inside); otherwise widen it, as before.
+    for logical_w in [8.0_f32, 14.0, 48.0, 120.0, 220.0] {
+        let narrow = logical_w <= 14.0;
         let start = (rect.left - (logical_w * scale).round() as i32).max(visible_left);
-        if end <= start + 12 {
+        if end <= start + if narrow { 4 } else { 12 } {
             continue;
         }
-        let sample_w = end - start;
-        let _ = sample_w;
         if let Some(rows) =
             sample_verified_strip(target, start, end - 1, y_top, y_bot, rect.top, height)
         {
-            let base = edge_band_base_color(&rows);
+            if narrow && !rows_are_uniform(&rows) {
+                continue;
+            }
+            let base = if narrow {
+                median_color(&rows)
+            } else {
+                edge_band_base_color(&rows)
+            };
             let clean = sanitize_row_profile(rows, base);
             return (base, true, Some(clean));
         }
@@ -3511,6 +3545,17 @@ mod tests {
     }
 
     #[test]
+    fn narrow_strip_with_a_pill_is_not_uniform() {
+        let dark = [24, 24, 24];
+        assert!(rows_are_uniform(&vec![dark; 40]));
+        let mut rows = vec![dark; 40];
+        for row in &mut rows[8..32] {
+            *row = [0, 122, 204];
+        }
+        assert!(!rows_are_uniform(&rows));
+    }
+
+    #[test]
     fn smooth_row_profile_replaces_isolated_outlier_but_keeps_gradient() {
         let rows = vec![[30, 30, 30], [240, 240, 240], [32, 32, 32], [40, 40, 40]];
         let smoothed = smooth_row_profile(rows);
@@ -3533,6 +3578,17 @@ mod tests {
         assert_eq!(base, dark);
         let clean = sanitize_row_profile(rows, base);
         assert!(clean.iter().all(|&c| c == dark));
+    }
+
+    #[test]
+    fn a_pill_reaching_the_bottom_edge_does_not_become_the_background() {
+        let dark = [24, 24, 24];
+        let blue = [0, 122, 204];
+        let mut rows = vec![dark; 40];
+        for row in &mut rows[6..40] {
+            *row = blue;
+        }
+        assert_eq!(edge_band_base_color(&rows), dark);
     }
 
     #[test]
