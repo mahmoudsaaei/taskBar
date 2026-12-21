@@ -1542,6 +1542,10 @@ pub fn on_minimize_start(hwnd: isize) {
 
 /// Immediately destroys the overlay for a closed window.
 pub fn on_window_destroyed(hwnd: isize) {
+    PROBE_CACHE.with_borrow_mut(|cache| cache.retain(|key, _| key.0 != hwnd));
+    LAST_SAMPLE.with_borrow_mut(|last| {
+        last.remove(&hwnd);
+    });
     let overlay = MANAGER.with_borrow_mut(|mgr| {
         mgr.row_colors.remove(&hwnd);
         let state = mgr.overlays.remove(&hwnd)?;
@@ -2277,7 +2281,7 @@ fn compute_geometry(target: isize, prev_height: Option<i32>) -> GeometryOutcome 
     // resize, maximize), to see exactly what was measured for each app.
     if prev_height != Some(rect.bottom - rect.top) {
         debug_log(&format!(
-            "traffic lights: class={class} via={source} scale={scale:.2} maximized={maximized} \
+            "traffic lights: hwnd={target:#x} class={class} via={source} scale={scale:.2} maximized={maximized} \
              window={visible:?} overlay={rect:?} height={}",
             rect.bottom - rect.top
         ));
@@ -2396,6 +2400,13 @@ fn dwm_caption_height(hwnd: HWND, scale: f32) -> Option<i32> {
 
 thread_local! {
     static DIAGNOSED: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
+    /// Last hit-test measured caption height per (window, maximized, scale%).
+    /// The probe sometimes gets no answer (a busy window, a DWM animation); the
+    /// overlay then jumped between that height and the smaller DWM one (45 <->
+    /// 61 px in the log for the very same window).
+    static PROBE_CACHE: RefCell<HashMap<(isize, bool, i32), i32>> = RefCell::new(HashMap::new());
+    /// Last colour logged per window, so the log shows where a wrong one came from.
+    static LAST_SAMPLE: RefCell<HashMap<isize, ([u8; 3], bool)>> = RefCell::new(HashMap::new());
 }
 
 /// Once per window class, writes to the log what the window answers to
@@ -2674,8 +2685,20 @@ fn fallback_buttons_rect(
     // Trust a clean pixel-detected edge directly across the full caption range
     // so apps with taller/shorter tab strips neither overhang nor expose the
     // native hover strip beneath the overlay.
-    let probed = probe_caption_height(hwnd, visible, scale)
+    let cache_key = (target, maximized, (scale * 100.0).round() as i32);
+    let hit = probe_caption_height(hwnd, visible, scale);
+    if let Some(h) = hit {
+        PROBE_CACHE.with_borrow_mut(|cache| {
+            cache.insert(cache_key, h);
+        });
+    }
+    let probed = hit
         .map(|h| (h, "hit-test"))
+        .or_else(|| {
+            PROBE_CACHE
+                .with_borrow(|cache| cache.get(&cache_key).copied())
+                .map(|h| (h, "hit-test (cached)"))
+        })
         .or_else(|| dwm_caption_height(hwnd, scale).map(|h| (h, "dwm-bounds")));
     if probed.is_none() {
         diagnose_caption(hwnd, class, visible, scale);
@@ -2684,7 +2707,9 @@ fn fallback_buttons_rect(
         // `h` runs from the frame's top edge to the last button row (inclusive).
         let height = (h + 1 - top_pad).max(1);
         if prev_height != Some(height) {
-            debug_log(&format!("caption height from {source}: {height} (class={class})"));
+            debug_log(&format!(
+                "caption height from {source}: {height} (class={class}, hwnd={target:#x})"
+            ));
         }
         height
     } else {
@@ -2955,6 +2980,26 @@ fn sample_verified_strip(
 /// per-row vertical gradient profile in a single `BitBlt` where possible.
 /// Returns `(representative_rgb, sampled_live, per_row_colors)`.
 fn sample_caption_bg_with_profile(
+    target: isize,
+    rect: RECT,
+    allow_inside: bool,
+) -> ([u8; 3], bool, Option<Vec<[u8; 3]>>) {
+    let result = sample_caption_bg_with_profile_inner(target, rect, allow_inside);
+    let (rgb, live) = (result.0, result.1);
+    let changed = LAST_SAMPLE.with_borrow_mut(|last| {
+        last.insert(target, (rgb, live)) != Some((rgb, live))
+    });
+    if changed {
+        debug_log(&format!(
+            "colour {target:#x} class={} rgb={rgb:?} live={live} (inside={allow_inside}, dwm={:?})",
+            window_class(HWND(target as *mut _)),
+            dwm_caption_color(target)
+        ));
+    }
+    result
+}
+
+fn sample_caption_bg_with_profile_inner(
     target: isize,
     rect: RECT,
     allow_inside: bool,
