@@ -65,7 +65,7 @@ use windows::{
                 SendMessageTimeoutW, SetTimer,
                 SetWindowPos, TITLEBARINFOEX, ULW_ALPHA, UpdateLayeredWindow, WINDOW_EX_STYLE,
                 WindowFromPoint, WM_CAPTURECHANGED, WM_GETTITLEBARINFOEX, WM_LBUTTONDOWN,
-                WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WNDCLASSW, WS_CAPTION, WS_CHILD,
+                WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCHITTEST, WNDCLASSW, WS_CAPTION, WS_CHILD,
                 WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MAXIMIZE,
                 WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
             },
@@ -1231,7 +1231,10 @@ fn run_due_resample(target: isize, style: Style) {
             slot.bg_color = state.bg_color;
             slot.bg_sampled = state.bg_sampled;
             slot.bg_cache = state.bg_cache;
-            slot.resample_at = None;
+            // A colour that just changed is confirmed once more; it stops
+            // as soon as two samples in a row agree.
+            slot.resample_at = changed
+                .then(|| Instant::now() + RESAMPLE_DELAY + Duration::from_millis(70));
         }
         if accept_profile && let Some(rows) = profile {
             mgr.row_colors.insert(target, rows);
@@ -1860,6 +1863,15 @@ fn sync_target(
     if state.bg_sampled {
         state.bg_cache[bg_slot(active)] = Some(state.bg_color);
     }
+    // A sample taken while the window is being created, maximized or restored
+    // can read the desktop / another window through DWM's animation (a dark
+    // box on a light window). Such a "live" colour used to stay forever, so
+    // every new or re-laid-out overlay confirms its colour once the window
+    // has settled.
+    if newly_created || layout_changed {
+        let confirm_at = Instant::now() + RESAMPLE_DELAY + Duration::from_millis(120);
+        state.resample_at = Some(state.resample_at.map_or(confirm_at, |t| t.max(confirm_at)));
+    }
 
     // Trust the window, not our flag: if something hid the overlay, a flag
     // that still said "visible" meant it was never shown again.
@@ -2282,6 +2294,75 @@ fn compute_geometry(target: isize, prev_height: Option<i32>) -> GeometryOutcome 
     })
 }
 
+/// `WM_NCHITTEST` results for the caption buttons.
+const HTMINBUTTON: usize = 8;
+const HTMAXBUTTON: usize = 9;
+const HTCLOSE: usize = 20;
+
+/// Asks `hwnd` what is at the screen point `(x, y)`. `Some(true)` when it is
+/// one of the three caption buttons, `None` when the window did not answer.
+fn caption_button_at(hwnd: HWND, x: i32, y: i32) -> Option<bool> {
+    let lparam = LPARAM(((u32::from(y as i16 as u16) << 16) | u32::from(x as i16 as u16)) as isize);
+    let mut result = 0usize;
+    // SAFETY: Short-timeout hit-test query; `SMTO_ABORTIFHUNG` keeps a hung
+    // window from stalling the UI thread.
+    let ok = unsafe {
+        SendMessageTimeoutW(
+            hwnd,
+            WM_NCHITTEST,
+            WPARAM(0),
+            lparam,
+            SMTO_ABORTIFHUNG | SMTO_BLOCK,
+            10,
+            Some(&mut result),
+        )
+    };
+    if ok.0 == 0 {
+        return None;
+    }
+    Some(matches!(result, HTMINBUTTON | HTMAXBUTTON | HTCLOSE))
+}
+
+/// The real height of the caption-button column: how far down the window
+/// itself answers "caption button" over the Close button. The old pixel scan
+/// guessed it from colours and gave 36..63 px for the same kind of window, and
+/// whatever stuck out below the overlay (a native hover highlight, a "Close"
+/// tooltip, a clickable native button) was the visible "lag"/glitch.
+/// `None` when the window does not report its buttons that way.
+fn probe_caption_height(hwnd: HWND, visible: RECT, scale: f32) -> Option<i32> {
+    let x = visible.right - (23.0 * scale).round() as i32;
+    let y0 = visible.top + (10.0 * scale).round() as i32;
+    let max_y = visible.top + (MAX_CAPTION_HEIGHT * scale).round() as i32;
+    if !caption_button_at(hwnd, x, y0)? {
+        return None;
+    }
+    let mut lo = y0; // last y known to be a button
+    let mut hi: Option<i32> = None; // first y known not to be one
+    let mut y = y0 + 4;
+    while y <= max_y {
+        if caption_button_at(hwnd, x, y)? {
+            lo = y;
+        } else {
+            hi = Some(y);
+            break;
+        }
+        y += 4;
+    }
+    let mut hi = hi?;
+    while hi - lo > 1 {
+        let mid = lo + (hi - lo) / 2;
+        if caption_button_at(hwnd, x, mid)? {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    let height = lo - visible.top + 1;
+    let min_h = (MIN_CAPTION_HEIGHT * scale).round() as i32;
+    let max_h = (MAX_CAPTION_HEIGHT * scale).round() as i32;
+    (min_h..=max_h).contains(&height).then_some(height)
+}
+
 /// What asking a window for its caption buttons gave.
 enum TitlebarQuery {
     /// The measured button group.
@@ -2523,18 +2604,27 @@ fn fallback_buttons_rect(
     // Trust a clean pixel-detected edge directly across the full caption range
     // so apps with taller/shorter tab strips neither overhang nor expose the
     // native hover strip beneath the overlay.
-    let height = detect_caption_height(
-        target,
-        left,
-        right,
-        top,
-        visible.left,
-        scale,
-        fallback_h,
-        prev_height,
-    )
-    .or(prev_height)
-    .unwrap_or(fallback_h);
+    let height = if let Some(h) = probe_caption_height(hwnd, visible, scale) {
+        // `h` runs from the frame's top edge to the last button row (inclusive).
+        let height = (h + 1 - top_pad).max(1);
+        if prev_height != Some(height) {
+            debug_log(&format!("caption height from hit-test: {height} (class={class})"));
+        }
+        height
+    } else {
+        detect_caption_height(
+            target,
+            left,
+            right,
+            top,
+            visible.left,
+            scale,
+            fallback_h,
+            prev_height,
+        )
+        .or(prev_height)
+        .unwrap_or(fallback_h)
+    };
     RECT {
         left,
         top,
