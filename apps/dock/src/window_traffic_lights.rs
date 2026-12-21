@@ -142,6 +142,13 @@ const MAX_ROW_DEVIATION: i32 = 28;
 /// Maximum time to keep a minimizing window's overlay visible while waiting
 /// for `IsIconic` / hide / cloak to confirm the window has left the screen.
 const MINIMIZE_HIDE_TIMEOUT: Duration = Duration::from_millis(250);
+/// While a genie flight pins the live overlay above its stand-in, the overlay
+/// must stay up until `hide_for_flight` / `Flight::drop` release it. Capture
+/// (up to 750 ms), handover and the flight itself take far longer than
+/// `MINIMIZE_HIDE_TIMEOUT`; hiding at 250 ms exposed the native caption
+/// buttons in the stand-in thumbnail. This is only a safety net (the flight's
+/// own timeout is 2 s).
+const FLIGHT_PIN_TIMEOUT: Duration = Duration::from_secs(3);
 /// How often we re-verify virtual desktop membership when no cloak/uncloak
 /// event has arrived (keeps COM STA message pumping off the hot path).
 const DESKTOP_CHECK_INTERVAL: Duration = Duration::from_secs(3);
@@ -292,6 +299,10 @@ struct Manager {
     /// Until when live caption screen sampling is paused (during minimize/restore
     /// transitions so fading windows cannot bleed into uncovered windows).
     color_sample_hold_until: Option<Instant>,
+    /// Genie flights alive right now. While any exists the screen shows
+    /// flying strips / a stand-in of the minimizing window, so live caption
+    /// sampling of *any* window would read that window's colours.
+    active_flights: u32,
     /// Until when the watchdog runs at `FAST_WATCHDOG_MS`.
     fast_until: Option<Instant>,
     /// Windows the watchdog found but could not give an overlay, and when.
@@ -471,7 +482,11 @@ unsafe extern "system" fn click_proc(_: HWND, _: u32, _: usize, _: u32) {
                     || is_cloaked(hwnd)
             }
         };
-        if should_hide_minimizing(gone, now.saturating_duration_since(started)) {
+        if should_hide_minimizing(
+            gone,
+            now.saturating_duration_since(started),
+            flight_pinned,
+        ) {
             let hide = MANAGER.with_borrow_mut(|mgr| {
                 let state = mgr.overlays.get_mut(&target)?;
                 if !state.visible || state.minimizing_at != Some(started) {
@@ -685,8 +700,13 @@ pub fn hide_for_flight(target: isize) {
     }
 }
 
-fn should_hide_minimizing(window_gone: bool, elapsed: Duration) -> bool {
-    window_gone || elapsed >= MINIMIZE_HIDE_TIMEOUT
+fn should_hide_minimizing(window_gone: bool, elapsed: Duration, flight_pinned: bool) -> bool {
+    let limit = if flight_pinned {
+        FLIGHT_PIN_TIMEOUT
+    } else {
+        MINIMIZE_HIDE_TIMEOUT
+    };
+    window_gone || elapsed >= limit
 }
 
 fn hold_color_sampling(duration: Duration) -> Instant {
@@ -705,8 +725,41 @@ fn sampling_allowed_at(hold_until: Option<Instant>, now: Instant) -> bool {
 }
 
 fn sampling_allowed() -> bool {
-    let hold_until = MANAGER.with_borrow(|mgr| mgr.color_sample_hold_until);
-    sampling_allowed_at(hold_until, Instant::now())
+    let (hold_until, flights) =
+        MANAGER.with_borrow(|mgr| (mgr.color_sample_hold_until, mgr.active_flights));
+    flights == 0 && sampling_allowed_at(hold_until, Instant::now())
+}
+
+/// A genie flight (minimize or restore) starts: stop sampling screen colours
+/// until it is completely gone. The fixed `COLOR_SAMPLE_COOLDOWN` was shorter
+/// than a whole flight (capture + handover + flight + settle), so a window
+/// uncovered underneath was sampled while the flying copy of the minimized
+/// window was still on screen and took ITS colour.
+pub fn begin_flight_hold() {
+    MANAGER.with_borrow_mut(|mgr| {
+        mgr.active_flights = mgr.active_flights.saturating_add(1);
+    });
+}
+
+/// The flight is gone. Re-verify every visible overlay's colour shortly after,
+/// once the screen shows only real windows again.
+pub fn end_flight_hold() {
+    let until = Instant::now() + Duration::from_millis(120);
+    MANAGER.with_borrow_mut(|mgr| {
+        mgr.active_flights = mgr.active_flights.saturating_sub(1);
+        mgr.color_sample_hold_until = Some(match mgr.color_sample_hold_until {
+            Some(existing) => existing.max(until),
+            None => until,
+        });
+        if mgr.active_flights == 0 {
+            for slot in mgr.overlays.values_mut() {
+                if slot.visible && slot.resample_at.is_none() {
+                    slot.resample_at = Some(until);
+                }
+            }
+        }
+    });
+    request_fast_watchdog();
 }
 
 /// Puts every visible overlay back directly above its window.
@@ -1582,6 +1635,7 @@ pub fn stop() {
         mgr.desktop_dirty = false;
         mgr.pending_reconcile = false;
         mgr.color_sample_hold_until = None;
+        mgr.active_flights = 0;
         mgr.overlays.drain().map(|(_, s)| s.overlay).collect()
     });
     for hwnd in hwnds {
@@ -3532,9 +3586,12 @@ mod tests {
 
     #[test]
     fn minimize_hide_waits_for_window_gone_or_timeout() {
-        assert!(!should_hide_minimizing(false, Duration::from_millis(40)));
-        assert!(should_hide_minimizing(true, Duration::from_millis(0)));
-        assert!(should_hide_minimizing(false, MINIMIZE_HIDE_TIMEOUT));
+        assert!(!should_hide_minimizing(false, Duration::from_millis(40), false));
+        assert!(should_hide_minimizing(true, Duration::from_millis(0), false));
+        assert!(should_hide_minimizing(false, MINIMIZE_HIDE_TIMEOUT, false));
+        // A flight-pinned overlay outlives the normal 250 ms timeout.
+        assert!(!should_hide_minimizing(false, MINIMIZE_HIDE_TIMEOUT, true));
+        assert!(should_hide_minimizing(false, FLIGHT_PIN_TIMEOUT, true));
     }
 
     #[test]

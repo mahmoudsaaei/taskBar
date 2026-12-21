@@ -856,6 +856,8 @@ impl Flight {
             return None;
         }
         let window = turn.edges(local(visible, screen));
+        // Paired with `end_flight_hold` in `Drop`.
+        crate::window_traffic_lights::begin_flight_hold();
         Some(Self {
             hwnd,
             created_at: Instant::now(),
@@ -935,6 +937,8 @@ impl Flight {
             }
             return None;
         };
+        // Paired with `end_flight_hold` in `Drop`.
+        crate::window_traffic_lights::begin_flight_hold();
         let flight = Self {
             hwnd,
             created_at: Instant::now(),
@@ -1292,6 +1296,9 @@ impl Drop for Flight {
             }
             let _ = DestroyWindow(self.overlay);
         }
+        // The flying copy is off the screen now: live caption sampling may
+        // resume (paired with `begin_flight_hold` in `start` / `restore`).
+        crate::window_traffic_lights::end_flight_hold();
     }
 }
 
