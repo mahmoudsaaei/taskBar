@@ -86,12 +86,14 @@ const OVERLAY_EX_STYLE: WINDOW_EX_STYLE =
 const DEFAULT_BUTTONS_WIDTH: f32 = 138.0;
 /// Default native caption bar height for standard Win32 / UWP frames.
 const DEFAULT_CAPTION_HEIGHT: f32 = 32.0;
-/// Minimum and maximum measured caption bar height (logical px).
 /// A measured caption height is reused for this long before it is measured again.
-const PROBE_REUSE: Duration = Duration::from_secs(5);
+const PROBE_REUSE: Duration = Duration::from_secs(30);
+/// A window that did not answer the caption probe is not asked again for this long.
+const PROBE_FAIL_BACKOFF: Duration = Duration::from_secs(10);
 /// A re-measure that differs a lot from the last one is only believed once the
 /// last one is this old.
 const PROBE_DISTRUST: Duration = Duration::from_secs(60);
+/// Minimum and maximum measured caption bar height (logical px).
 const MIN_CAPTION_HEIGHT: f32 = 24.0;
 const MAX_CAPTION_HEIGHT: f32 = 56.0;
 /// Right margin inside the overlay so the red button sits cleanly inside the window edge.
@@ -545,21 +547,37 @@ fn pre_raise_overlay_at(pt: POINT) {
                     if target == mgr.foreground { "in front" } else { "behind" }
                 ),
             );
-            Some(state.overlay)
+            Some((state.overlay, target))
         } else {
             None
         }
     });
-    let Some(overlay) = overlay else {
+    let Some((overlay, target)) = overlay else {
         return;
     };
+    HOOK_AT.set(Some((target, Instant::now())));
     let below = find_non_overlay_topmost_above(overlay);
     let flags = SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE;
     // SAFETY: `overlay` is owned by this UI thread.
-    unsafe {
-        let _ = SetWindowPos(overlay, Some(HWND_TOPMOST), 0, 0, 0, 0, flags);
-        if let Some(above) = below {
-            let _ = SetWindowPos(overlay, Some(above), 0, 0, 0, 0, flags);
+    let (first, second) = unsafe {
+        let first = SetWindowPos(overlay, Some(HWND_TOPMOST), 0, 0, 0, 0, flags);
+        let second = below.map(|above| SetWindowPos(overlay, Some(above), 0, 0, 0, 0, flags));
+        (first, second)
+    };
+    if LAG_DIAGNOSTICS {
+        // What the raise did: if the overlay is still not above the window
+        // here, the hook cannot help for this click and the line says why.
+        let above_now = overlay_above_target(HWND(target as *mut _), overlay);
+        let failed = first.is_err() || second.as_ref().is_some_and(Result::is_err);
+        if failed || above_now != Some(true) {
+            lag_log(
+                "HOOK",
+                target,
+                &format!(
+                    "pre-raise did NOT put the overlay above its window: above={above_now:?}, topmost={}, first={first:?}, second={second:?}, below_topmost={below:?}",
+                    is_topmost(overlay)
+                ),
+            );
         }
     }
 }
@@ -1389,6 +1407,18 @@ fn run_due_resample(target: isize, style: Style) {
     if Instant::now() < due || !state.visible || !sampling_allowed() {
         return;
     }
+    // A window behind the front one already has its inactive colour stored.
+    // Copying the screen to confirm it costs 30-80 ms of the UI thread, and
+    // the log showed it repeating every ~200 ms for such a window, which
+    // delayed every overlay (stale frames, native buttons showing).
+    if !state.active && state.bg_sampled && state.bg_cache[bg_slot(false)].is_some() {
+        MANAGER.with_borrow_mut(|mgr| {
+            if let Some(slot) = mgr.overlays.get_mut(&target) {
+                slot.resample_at = None;
+            }
+        });
+        return;
+    }
     let _slow = SlowGuard::new("SLOW resample", target, 20);
     // The colour belongs to the state the overlay is in. If focus has moved on
     // and the state update has not run yet, this sample would read the other
@@ -1461,7 +1491,9 @@ fn run_due_resample(target: isize, style: Style) {
     // A sample that could not be taken (pointer near the strip, strip
     // covered) is simply tried again a little later.
     let next_resample = if !live {
-        Some(Instant::now() + Duration::from_millis(250))
+        // Each try is a screen copy (30-80 ms): not every 250 ms. Moving or
+        // re-activating the window schedules a sample again anyway.
+        Some(Instant::now() + Duration::from_millis(1500))
     } else if colour_changed {
         Some(Instant::now() + RESAMPLE_DELAY + Duration::from_millis(70))
     } else {
@@ -1790,6 +1822,7 @@ pub fn on_minimize_start(hwnd: isize) {
 pub fn on_window_destroyed(hwnd: isize) {
     PROBE_CACHE.with_borrow_mut(|cache| cache.retain(|key, _| key.0 != hwnd));
     PROBE_AT.with_borrow_mut(|at| at.retain(|key, _| key.0 != hwnd));
+    PROBE_FAILED.with_borrow_mut(|failed| failed.retain(|key, _| key.0 != hwnd));
     PENDING_BG.with_borrow_mut(|pending| {
         pending.remove(&hwnd);
     });
@@ -2662,12 +2695,17 @@ fn diagnose_overlay(target: HWND, overlay: HWND, after: bool) {
                 since.insert(key, Instant::now());
             });
             let (foreground, class) = (tracker::foreground_window(), window_class(target));
+            let since_hook = HOOK_AT
+                .get()
+                .filter(|&(clicked, _)| clicked == key)
+                .map(|(_, at)| at.elapsed().as_millis());
             lag_log(
                 "EXPOSED",
                 key,
                 &format!(
-                    "overlay is BELOW its window (native buttons visible); class={class} foreground={foreground:#x} seen_before_restack={}",
-                    !after
+                    "overlay is BELOW its window (native buttons visible); class={class} foreground={foreground:#x} seen_before_restack={} overlay_topmost={} ms_since_hook_click={since_hook:?}",
+                    !after,
+                    is_topmost(overlay)
                 ),
             );
         }
@@ -2919,6 +2957,10 @@ thread_local! {
     static PROBE_AT: RefCell<HashMap<(isize, bool, i32), Instant>> = RefCell::new(HashMap::new());
     /// A big colour change seen once and waiting for a second sample to agree.
     static PENDING_BG: RefCell<HashMap<isize, [u8; 3]>> = RefCell::new(HashMap::new());
+    /// When the caption probe last got no answer from a window.
+    static PROBE_FAILED: RefCell<HashMap<(isize, bool, i32), Instant>> = RefCell::new(HashMap::new());
+    /// The last click the mouse hook pre-raised an overlay for.
+    static HOOK_AT: std::cell::Cell<Option<(isize, Instant)>> = const { std::cell::Cell::new(None) };
     /// Last `lag_log` line per (kind, window), to rate-limit the log.
     static LAG_LAST: RefCell<HashMap<(&'static str, isize), Instant>> = RefCell::new(HashMap::new());
     /// Windows whose overlay was last seen below them, and since when.
@@ -3250,10 +3292,26 @@ fn fallback_buttons_rect(
     let cache_key = (target, maximized, (scale * 100.0).round() as i32);
     let cached_probe = PROBE_CACHE.with_borrow(|cache| cache.get(&cache_key).copied());
     let probe_age = PROBE_AT.with_borrow(|at| at.get(&cache_key).map(Instant::elapsed));
-    let hit = if cached_probe.is_some() && probe_age.is_some_and(|age| age < PROBE_REUSE) {
+    // A window that did not answer the probe (File Explorer) is not asked
+    // again for a while: each try cost 15-30 ms of the UI thread, on every
+    // re-measure, and delayed the overlay behind a moving window.
+    let failed_recently = PROBE_FAILED.with_borrow(|failed| {
+        failed
+            .get(&cache_key)
+            .is_some_and(|at| at.elapsed() < PROBE_FAIL_BACKOFF)
+    });
+    let hit = if failed_recently
+        || (cached_probe.is_some() && probe_age.is_some_and(|age| age < PROBE_REUSE))
+    {
         None
     } else {
-        probe_caption_height(hwnd, visible, scale)
+        let answer = probe_caption_height(hwnd, visible, scale);
+        if answer.is_none() {
+            PROBE_FAILED.with_borrow_mut(|failed| {
+                failed.insert(cache_key, Instant::now());
+            });
+        }
+        answer
     };
     // A re-measure far from a recent one is a bad answer (mid-resize), not a
     // new caption; only an old measurement gives way to such a change.
