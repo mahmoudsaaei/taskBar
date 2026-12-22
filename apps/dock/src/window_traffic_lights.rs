@@ -65,6 +65,8 @@ use windows::{
                 SendMessageTimeoutW, SetTimer,
                 SetWindowPos, TITLEBARINFOEX, ULW_ALPHA, UpdateLayeredWindow, WINDOW_EX_STYLE,
                 WindowFromPoint, WM_CAPTURECHANGED, WM_GETTITLEBARINFOEX, WM_LBUTTONDOWN,
+                CallNextHookEx, HHOOK, MSLLHOOKSTRUCT, SetWindowsHookExW, UnhookWindowsHookEx,
+                WH_MOUSE_LL, WM_RBUTTONDOWN,
                 WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCHITTEST, WNDCLASSW, WS_CAPTION, WS_CHILD,
                 WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MAXIMIZE,
                 WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
@@ -301,6 +303,10 @@ struct Manager {
     watchdog_ms: u32,
     /// Thread timer that polls the mouse buttons; zero when not running.
     click_timer: usize,
+    /// Low-level mouse hook (`HHOOK` as an integer); zero when not installed.
+    /// It raises a clicked window's overlay *before* the window itself is
+    /// raised, so the native buttons never show for a frame.
+    mouse_hook: isize,
     buttons_down: bool,
     burst_until: Option<Instant>,
     /// Until when live caption screen sampling is paused (during minimize/restore
@@ -442,6 +448,84 @@ fn start_watchdog() {
     let click = unsafe { SetTimer(None, 0, CLICK_POLL_MS, Some(click_proc)) };
     if click != 0 {
         MANAGER.with_borrow_mut(|mgr| mgr.click_timer = click);
+    }
+    install_mouse_hook();
+}
+
+/// Installs the low-level mouse hook (once). It runs on the UI thread before
+/// the click reaches the window under the cursor.
+fn install_mouse_hook() {
+    if MANAGER.with_borrow(|mgr| mgr.mouse_hook != 0) {
+        return;
+    }
+    // SAFETY: Installs a thread-affine low-level hook; its callback only
+    // reads window state and restacks our own overlays.
+    unsafe {
+        let Ok(instance) = GetModuleHandleW(None) else {
+            return;
+        };
+        if let Ok(hook) = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook_proc), Some(instance.into()), 0) {
+            MANAGER.with_borrow_mut(|mgr| mgr.mouse_hook = hook.0 as isize);
+        }
+    }
+}
+
+fn remove_mouse_hook() {
+    let hook = MANAGER.with_borrow_mut(|mgr| std::mem::take(&mut mgr.mouse_hook));
+    if hook != 0 {
+        // SAFETY: Removes the hook installed by `install_mouse_hook`.
+        unsafe {
+            let _ = UnhookWindowsHookEx(HHOOK(hook as *mut _));
+        }
+    }
+}
+
+unsafe extern "system" fn mouse_hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code >= 0 && (wparam.0 as u32 == WM_LBUTTONDOWN || wparam.0 as u32 == WM_RBUTTONDOWN) {
+        // SAFETY: For `WH_MOUSE_LL`, `lparam` points to an `MSLLHOOKSTRUCT`.
+        let pt = unsafe { (*(lparam.0 as *const MSLLHOOKSTRUCT)).pt };
+        pre_raise_overlay_at(pt);
+    }
+    // SAFETY: Standard forwarding to the next hook.
+    unsafe { CallNextHookEx(None, code, wparam, lparam) }
+}
+
+/// A click is about to activate (and raise) the window under `pt`. Put that
+/// window's overlay at the front of the topmost band now, so it is already
+/// above the window when the window comes up. Never blocks and never panics:
+/// if the manager is busy, the normal restack paths do the job a few ms later.
+fn pre_raise_overlay_at(pt: POINT) {
+    let overlay = MANAGER.with(|cell| {
+        let mgr = cell.try_borrow().ok()?;
+        if !mgr.style.enabled {
+            return None;
+        }
+        // SAFETY: Read-only hit-test queries.
+        let root = unsafe {
+            let hit = WindowFromPoint(pt);
+            if hit.0.is_null() {
+                return None;
+            }
+            GetAncestor(hit, GA_ROOT)
+        };
+        let target = root.0 as isize;
+        if target == mgr.foreground {
+            return None;
+        }
+        let state = mgr.overlays.get(&target)?;
+        (state.visible && state.flight_pinned.is_none()).then_some(state.overlay)
+    });
+    let Some(overlay) = overlay else {
+        return;
+    };
+    let below = find_non_overlay_topmost_above(overlay);
+    let flags = SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE;
+    // SAFETY: `overlay` is owned by this UI thread.
+    unsafe {
+        let _ = SetWindowPos(overlay, Some(HWND_TOPMOST), 0, 0, 0, 0, flags);
+        if let Some(above) = below {
+            let _ = SetWindowPos(overlay, Some(above), 0, 0, 0, 0, flags);
+        }
     }
 }
 
@@ -992,6 +1076,7 @@ fn relax_watchdog_if_due() {
 }
 
 fn stop_watchdog() {
+    remove_mouse_hook();
     let click = MANAGER.with_borrow_mut(|mgr| {
         mgr.buttons_down = false;
         mgr.burst_until = None;
@@ -1270,7 +1355,25 @@ fn run_due_resample(target: isize, style: Style) {
     let (sampled, live, profile) = sample_caption_bg_with_profile(target, state.rect, false);
     let (next, next_live) = resolve_bg(state.bg_color, state.bg_sampled, sampled, live);
     let accept_profile = live && next == sampled;
-    let changed = next != state.bg_color || (accept_profile && profile.is_some());
+    // Only a real difference counts as a change. Counting "a profile was
+    // sampled" as one re-armed this resample forever: a screen copy and a
+    // repaint every ~350 ms, which is what made the colour wander with the
+    // mouse and clicks.
+    let colour_changed = next != state.bg_color;
+    let profile_changed = accept_profile
+        && profile.as_ref().is_some_and(|rows| {
+            MANAGER.with_borrow(|mgr| mgr.row_colors.get(&target) != Some(rows))
+        });
+    let changed = colour_changed || profile_changed;
+    // A sample that could not be taken (pointer near the strip, strip
+    // covered) is simply tried again a little later.
+    let next_resample = if !live {
+        Some(Instant::now() + Duration::from_millis(250))
+    } else if colour_changed {
+        Some(Instant::now() + RESAMPLE_DELAY + Duration::from_millis(70))
+    } else {
+        None
+    };
     state.bg_color = next;
     state.bg_sampled = next_live;
     if next_live {
@@ -1283,8 +1386,7 @@ fn run_due_resample(target: isize, style: Style) {
             slot.bg_cache = state.bg_cache;
             // A colour that just changed is confirmed once more; it stops
             // as soon as two samples in a row agree.
-            slot.resample_at = changed
-                .then(|| Instant::now() + RESAMPLE_DELAY + Duration::from_millis(70));
+            slot.resample_at = next_resample;
         }
         if accept_profile && let Some(rows) = profile {
             mgr.row_colors.insert(target, rows);
@@ -1874,7 +1976,11 @@ fn sync_target(
     let size_changed = prev_size != new_size || layout_changed;
     let pos_changed = state.rect.left != geom.rect.left || state.rect.top != geom.rect.top;
     let active_changed = state.active != active;
-    let mut need_sample = !state.bg_sampled || layout_changed;
+    // A maximize/restore or scale change keeps the caption colour. Sampling
+    // right then both read the window mid-animation (wrong colours) and cost
+    // 40-60 ms before the overlay moved, which showed the native buttons.
+    // Keep the colour, move at once; the confirming sample is scheduled below.
+    let mut need_sample = !state.bg_sampled;
     let mut color_changed = false;
     // False while `bg_color` still belongs to the previous active/inactive
     // state: it must not be stored in the cache slot of the new state.
@@ -1896,7 +2002,10 @@ fn sync_target(
                 });
                 color_changed = true;
             }
-            None => need_sample = true,
+            // No colour known for the new state yet: keep the one on screen
+            // (sampling now would read DWM's fade) and let the delayed sample
+            // below fix it once, instead of flashing a wrong colour first.
+            None => {}
         }
         state.resample_at = Some(Instant::now() + RESAMPLE_DELAY);
     }
@@ -2073,14 +2182,19 @@ fn update_target_state(target: isize, active: bool, style: Style) {
     let before = state.bg_color;
     let can_sample = sampling_allowed();
     let mut new_profile: Option<Vec<[u8; 3]>> = None;
+    let mut used_cache = false;
     if active_changed {
         match state.bg_cache[bg_slot(active)] {
             // Known colour for the new state: use it now; the delayed sample
             // confirms it once DWM's fade is over.
             Some(cached) => {
+                used_cache = true;
                 state.bg_color = cached;
                 state.bg_sampled = true;
             }
+            // A live colour is already on screen: keep it and let the delayed
+            // sample correct it once. Sampling mid-fade flashed a wrong one.
+            None if state.bg_sampled => {}
             None if can_sample => {
                 let (sampled_bg, sampled_now, profile) =
                     sample_caption_bg_with_profile(target, state.rect, false);
@@ -2133,7 +2247,7 @@ fn update_target_state(target: isize, active: bool, style: Style) {
             slot.bg_cache = state.bg_cache;
             slot.resample_at = state.resample_at;
         }
-        if active_changed && new_profile.is_none() {
+        if active_changed && used_cache && new_profile.is_none() {
             mgr.row_colors.remove(&target);
         }
         if let Some(rows) = new_profile {
