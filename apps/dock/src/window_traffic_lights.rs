@@ -111,7 +111,10 @@ const REORDER_RESTACK_INTERVAL: Duration = Duration::from_millis(16);
 /// A new live-sampled background must differ from the current one by at least
 /// this much (sum of channel deltas) before it replaces it. Small enough to
 /// eliminate visible seams while still ignoring 1-bit dither noise.
-const BG_HYSTERESIS: i32 = 3;
+const BG_HYSTERESIS: i32 = 10;
+/// From the moment the yellow button is pressed, the overlay stays up at
+/// least this long so the native buttons never show before the window leaves.
+const MINIMIZE_GRACE: Duration = Duration::from_millis(150);
 /// Upper bound for the Z-order walk in `plan_zorder`.
 const MAX_ZORDER_WALK: usize = 4096;
 /// How often the watchdog re-checks every overlay (and looks for new windows).
@@ -512,6 +515,19 @@ unsafe extern "system" fn click_proc(_: HWND, _: u32, _: usize, _: u32) {
                 hide_hwnd(hwnd_to_hide);
                 hid_any = true;
             }
+        } else if !gone
+            && !flight_pinned
+            && now.saturating_duration_since(started) >= MINIMIZE_HIDE_TIMEOUT
+        {
+            // The window is still there (the minimize was refused or is not
+            // happening): stop treating it as minimizing, keep the lights.
+            MANAGER.with_borrow_mut(|mgr| {
+                if let Some(state) = mgr.overlays.get_mut(&target)
+                    && state.minimizing_at == Some(started)
+                {
+                    state.minimizing_at = None;
+                }
+            });
         }
     }
     if run {
@@ -708,12 +724,13 @@ pub fn hide_for_flight(target: isize) {
 }
 
 fn should_hide_minimizing(window_gone: bool, elapsed: Duration, flight_pinned: bool) -> bool {
-    let limit = if flight_pinned {
-        FLIGHT_PIN_TIMEOUT
+    if flight_pinned {
+        elapsed >= FLIGHT_PIN_TIMEOUT
     } else {
-        MINIMIZE_HIDE_TIMEOUT
-    };
-    window_gone || elapsed >= limit
+        // Never before the grace period (a flight may still pin the overlay),
+        // and only once the window has really left the screen.
+        window_gone && elapsed >= MINIMIZE_GRACE
+    }
 }
 
 fn hold_color_sampling(duration: Duration) -> Instant {
@@ -1698,10 +1715,15 @@ fn sync_target(
     // the overlay (and drop its pin) while the stand-in thumbnail, with the
     // native caption buttons, is still on screen. This is what made large
     // (maximized) windows flash the native buttons on minimize.
+    // The same holds for the first moments after the yellow button was
+    // pressed or a minimize started: the flight has not pinned the overlay
+    // yet, but hiding it now would expose the native buttons.
     if MANAGER.with_borrow(|mgr| {
-        mgr.overlays
-            .get(&target)
-            .is_some_and(|s| s.flight_pinned.is_some())
+        mgr.overlays.get(&target).is_some_and(|s| {
+            s.flight_pinned.is_some()
+                || s.minimizing_at
+                    .is_some_and(|at| at.elapsed() < MINIMIZE_GRACE)
+        })
     }) {
         return;
     }
@@ -1854,6 +1876,9 @@ fn sync_target(
     let active_changed = state.active != active;
     let mut need_sample = !state.bg_sampled || layout_changed;
     let mut color_changed = false;
+    // False while `bg_color` still belongs to the previous active/inactive
+    // state: it must not be stored in the cache slot of the new state.
+    let mut colour_matches_state = !active_changed;
 
     if active_changed {
         // Reuse what this window looked like in the new state; sampling now
@@ -1861,6 +1886,7 @@ fn sync_target(
         // sample below confirms (or corrects) it afterwards.
         match state.bg_cache[bg_slot(active)] {
             Some(cached) => {
+                colour_matches_state = true;
                 state.bg_color = cached;
                 state.bg_sampled = true;
                 // The per-row profile belongs to the OTHER state's colour and
@@ -1888,6 +1914,9 @@ fn sync_target(
         state.bg_color = next_bg;
         state.bg_sampled = sampled_live;
         state.last_sample_try = Some(Instant::now());
+        if sampled_now {
+            colour_matches_state = true;
+        }
         if accept_profile {
             new_profile = profile;
         }
@@ -1899,7 +1928,7 @@ fn sync_target(
         state.bg_color = fallback;
         state.resample_at = Some(Instant::now() + COLOR_SAMPLE_COOLDOWN);
     }
-    if state.bg_sampled {
+    if state.bg_sampled && colour_matches_state {
         state.bg_cache[bg_slot(active)] = Some(state.bg_color);
     }
     // A sample taken while the window is being created, maximized or restored
@@ -2736,7 +2765,7 @@ fn fallback_buttons_rect(
         }
     }
     let height_logical = match class {
-        "CabinetWClass" => 40.0,
+        "CabinetWClass" => 32.0,
         "Chrome_WidgetWin_1" | "MozillaWindowClass" => if maximized { 34.0 } else { 40.0 },
         "CASCADIA_HOSTING_WINDOW_CLASS" => if maximized { 36.0 } else { 40.0 },
         "ApplicationFrameWindow" => DEFAULT_CAPTION_HEIGHT,
@@ -3038,6 +3067,25 @@ fn sanitize_row_profile(mut rows: Vec<[u8; 3]>, base_bg: [u8; 3]) -> Vec<[u8; 3]
     smooth_row_profile(rows)
 }
 
+/// True while a mouse button is held or the cursor is within a small halo of
+/// the given screen rectangle.
+fn pointer_disturbs(left: i32, right: i32, top: i32, bottom: i32) -> bool {
+    // SAFETY: Read-only input queries.
+    unsafe {
+        if (GetAsyncKeyState(i32::from(VK_LBUTTON.0)) as u16 & 0x8000) != 0
+            || (GetAsyncKeyState(i32::from(VK_RBUTTON.0)) as u16 & 0x8000) != 0
+        {
+            return true;
+        }
+        let mut pt = POINT::default();
+        if GetCursorPos(&mut pt).is_err() {
+            return false;
+        }
+        let halo = 40;
+        pt.x >= left - halo && pt.x <= right + halo && pt.y >= top - halo && pt.y <= bottom + halo
+    }
+}
+
 /// Copies a strip of the screen only when it belongs to `target` both BEFORE
 /// and AFTER the copy. Checking only before left a window in which another
 /// window (or a flying copy of a minimized one) appeared between the check
@@ -3054,6 +3102,17 @@ fn sample_verified_strip(
     height: i32,
 ) -> Option<Vec<[u8; 3]>> {
     if MANAGER.with_borrow(|mgr| mgr.active_flights > 0) {
+        return None;
+    }
+    // While the pointer is near the strip (hover highlight) or a button is
+    // held, the pixels are not the bare title bar. Only skip when a good live
+    // colour already exists, so the very first sample is never delayed.
+    let has_live = MANAGER.with_borrow(|mgr| {
+        mgr.overlays
+            .get(&target)
+            .is_some_and(|state| state.bg_sampled)
+    });
+    if has_live && pointer_disturbs(left, right, top, top + height) {
         return None;
     }
     let on_target = || {
@@ -3752,6 +3811,12 @@ unsafe extern "system" fn overlay_wndproc(
                             let _ = tracker::request_close_window(target);
                         }
                         WindowControl::Minimize => {
+                            // Pin the overlay before the window starts moving.
+                            MANAGER.with_borrow_mut(|mgr| {
+                                if let Some(slot) = mgr.overlays.get_mut(&target) {
+                                    slot.minimizing_at = Some(Instant::now());
+                                }
+                            });
                             let _ = tracker::request_minimize_window(target);
                         }
                         WindowControl::Maximize => {
@@ -4001,8 +4066,11 @@ mod tests {
     #[test]
     fn minimize_hide_waits_for_window_gone_or_timeout() {
         assert!(!should_hide_minimizing(false, Duration::from_millis(40), false));
-        assert!(should_hide_minimizing(true, Duration::from_millis(0), false));
-        assert!(should_hide_minimizing(false, MINIMIZE_HIDE_TIMEOUT, false));
+        // Gone, but still inside the grace period: stay up.
+        assert!(!should_hide_minimizing(true, Duration::from_millis(0), false));
+        assert!(should_hide_minimizing(true, MINIMIZE_GRACE, false));
+        // Not gone: never hidden by the timeout alone.
+        assert!(!should_hide_minimizing(false, MINIMIZE_HIDE_TIMEOUT, false));
         // A flight-pinned overlay outlives the normal 250 ms timeout.
         assert!(!should_hide_minimizing(false, MINIMIZE_HIDE_TIMEOUT, true));
         assert!(should_hide_minimizing(false, FLIGHT_PIN_TIMEOUT, true));
