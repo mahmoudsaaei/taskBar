@@ -87,6 +87,11 @@ const DEFAULT_BUTTONS_WIDTH: f32 = 138.0;
 /// Default native caption bar height for standard Win32 / UWP frames.
 const DEFAULT_CAPTION_HEIGHT: f32 = 32.0;
 /// Minimum and maximum measured caption bar height (logical px).
+/// A measured caption height is reused for this long before it is measured again.
+const PROBE_REUSE: Duration = Duration::from_secs(5);
+/// A re-measure that differs a lot from the last one is only believed once the
+/// last one is this old.
+const PROBE_DISTRUST: Duration = Duration::from_secs(60);
 const MIN_CAPTION_HEIGHT: f32 = 24.0;
 const MAX_CAPTION_HEIGHT: f32 = 56.0;
 /// Right margin inside the overlay so the red button sits cleanly inside the window edge.
@@ -114,6 +119,8 @@ const REORDER_RESTACK_INTERVAL: Duration = Duration::from_millis(16);
 /// this much (sum of channel deltas) before it replaces it. Small enough to
 /// eliminate visible seams while still ignoring 1-bit dither noise.
 const BG_HYSTERESIS: i32 = 10;
+/// A colour change at least this large needs a second agreeing sample.
+const BIG_BG_JUMP: i32 = 24;
 /// From the moment the yellow button is pressed, the overlay stays up at
 /// least this long so the native buttons never show before the window leaves.
 const MINIMIZE_GRACE: Duration = Duration::from_millis(150);
@@ -455,6 +462,17 @@ fn start_watchdog() {
 /// Installs the low-level mouse hook (once). It runs on the UI thread before
 /// the click reaches the window under the cursor.
 fn install_mouse_hook() {
+    static LEGEND: std::sync::Once = std::sync::Once::new();
+    LEGEND.call_once(|| {
+        if LAG_DIAGNOSTICS {
+            debug_log(
+                "LAG diagnostics on. EXPOSED = overlay below its window (native buttons visible, \
+                 with how long); STALE-FRAME = overlay on an old window rectangle; SLOW x = a UI \
+                 thread step took long; BG = background colour change and its source; \
+                 HOOK = mouse hook on a click; CLICK = maximize/restore click to re-measure",
+            );
+        }
+    });
     if MANAGER.with_borrow(|mgr| mgr.mouse_hook != 0) {
         return;
     }
@@ -495,8 +513,12 @@ unsafe extern "system" fn mouse_hook_proc(code: i32, wparam: WPARAM, lparam: LPA
 /// above the window when the window comes up. Never blocks and never panics:
 /// if the manager is busy, the normal restack paths do the job a few ms later.
 fn pre_raise_overlay_at(pt: POINT) {
+    let _slow = SlowGuard::new("SLOW mouse-hook", 0, 8);
     let overlay = MANAGER.with(|cell| {
-        let mgr = cell.try_borrow().ok()?;
+        let Ok(mgr) = cell.try_borrow() else {
+            lag_log("HOOK", 0, "skipped: the manager was busy, so this click was not pre-raised");
+            return None;
+        };
         if !mgr.style.enabled {
             return None;
         }
@@ -509,11 +531,24 @@ fn pre_raise_overlay_at(pt: POINT) {
             GetAncestor(hit, GA_ROOT)
         };
         let target = root.0 as isize;
-        if target == mgr.foreground {
-            return None;
-        }
+        // Also for the window that is already in front: when a helper window
+        // of the same app sits above it, its overlay lives just under that
+        // helper, and the click raises the app window above both (flash of the
+        // native buttons until the next restack).
         let state = mgr.overlays.get(&target)?;
-        (state.visible && state.flight_pinned.is_none()).then_some(state.overlay)
+        if state.visible && state.flight_pinned.is_none() {
+            lag_log(
+                "HOOK",
+                target,
+                &format!(
+                    "click on this window, pre-raising its overlay (window was {})",
+                    if target == mgr.foreground { "in front" } else { "behind" }
+                ),
+            );
+            Some(state.overlay)
+        } else {
+            None
+        }
     });
     let Some(overlay) = overlay else {
         return;
@@ -957,10 +992,12 @@ fn restack_overlay(target: HWND, overlay: HWND) -> Option<ZOrderPlan> {
         }
         return None;
     }
+    diagnose_overlay(target, overlay, false);
     let plan = plan_zorder(target, overlay);
     if let Some(plan) = plan {
         apply_zorder_plan(target, overlay, plan);
     }
+    diagnose_overlay(target, overlay, true);
     // SAFETY: Read-only visibility query on our own overlay HWND.
     if !unsafe { IsWindowVisible(overlay).as_bool() } {
         request_fast_watchdog();
@@ -1352,7 +1389,53 @@ fn run_due_resample(target: isize, style: Style) {
     if Instant::now() < due || !state.visible || !sampling_allowed() {
         return;
     }
+    let _slow = SlowGuard::new("SLOW resample", target, 20);
+    // The colour belongs to the state the overlay is in. If focus has moved on
+    // and the state update has not run yet, this sample would read the other
+    // state's colour and store it under the wrong one.
+    let is_front = tracker::foreground_window() == target;
+    if state.active != is_front {
+        return;
+    }
     let (sampled, live, profile) = sample_caption_bg_with_profile(target, state.rect, false);
+    // A big jump away from a colour that is already live is believed only when
+    // a second sample agrees: one caught a hover, a tab drag or a fade, and
+    // painted a wrong colour for a moment.
+    let big_jump = live
+        && state.bg_sampled
+        && color_distance(state.bg_color, sampled) >= BIG_BG_JUMP;
+    let confirmed = PENDING_BG.with_borrow_mut(|pending| {
+        if !big_jump {
+            pending.remove(&target);
+            return true;
+        }
+        match pending.get(&target) {
+            Some(&seen) if color_distance(seen, sampled) < BG_HYSTERESIS => {
+                pending.remove(&target);
+                true
+            }
+            _ => {
+                pending.insert(target, sampled);
+                false
+            }
+        }
+    });
+    if !confirmed {
+        lag_log(
+            "BG",
+            target,
+            &format!(
+                "resample: big jump {:?} -> {sampled:?} held until a second sample agrees (active={})",
+                state.bg_color, state.active
+            ),
+        );
+        MANAGER.with_borrow_mut(|mgr| {
+            if let Some(slot) = mgr.overlays.get_mut(&target) {
+                slot.resample_at = Some(Instant::now() + Duration::from_millis(120));
+            }
+        });
+        return;
+    }
     let (next, next_live) = resolve_bg(state.bg_color, state.bg_sampled, sampled, live);
     let accept_profile = live && next == sampled;
     // Only a real difference counts as a change. Counting "a profile was
@@ -1365,6 +1448,16 @@ fn run_due_resample(target: isize, style: Style) {
             MANAGER.with_borrow(|mgr| mgr.row_colors.get(&target) != Some(rows))
         });
     let changed = colour_changed || profile_changed;
+    if colour_changed {
+        lag_log(
+            "BG",
+            target,
+            &format!(
+                "resample applied {:?} -> {next:?} (active={}, live={live})",
+                state.bg_color, state.active
+            ),
+        );
+    }
     // A sample that could not be taken (pointer near the strip, strip
     // covered) is simply tried again a little later.
     let next_resample = if !live {
@@ -1696,6 +1789,10 @@ pub fn on_minimize_start(hwnd: isize) {
 /// Immediately destroys the overlay for a closed window.
 pub fn on_window_destroyed(hwnd: isize) {
     PROBE_CACHE.with_borrow_mut(|cache| cache.retain(|key, _| key.0 != hwnd));
+    PROBE_AT.with_borrow_mut(|at| at.retain(|key, _| key.0 != hwnd));
+    PENDING_BG.with_borrow_mut(|pending| {
+        pending.remove(&hwnd);
+    });
     PROBE_TRIES.with_borrow_mut(|tries| tries.retain(|key, _| key.0 != hwnd));
     LAST_SAMPLE.with_borrow_mut(|last| {
         last.remove(&hwnd);
@@ -1811,6 +1908,7 @@ fn sync_target(
     fast_path: bool,
     force_desktop_check: bool,
 ) {
+    let _slow = SlowGuard::new("SLOW sync_target", target, 16);
     // A minimize flight owns this overlay until `hide_for_flight` / `Flight::drop`:
     // the dock's own window list already reports the window as minimized and
     // the window is cloaked/not visible, and either would make this pass hide
@@ -1982,6 +2080,7 @@ fn sync_target(
     // Keep the colour, move at once; the confirming sample is scheduled below.
     let mut need_sample = !state.bg_sampled;
     let mut color_changed = false;
+    let bg_before = state.bg_color;
     // False while `bg_color` still belongs to the previous active/inactive
     // state: it must not be stored in the cache slot of the new state.
     let mut colour_matches_state = !active_changed;
@@ -2039,6 +2138,16 @@ fn sync_target(
     }
     if state.bg_sampled && colour_matches_state {
         state.bg_cache[bg_slot(active)] = Some(state.bg_color);
+    }
+    if color_changed && state.bg_color != bg_before {
+        lag_log(
+            "BG",
+            target,
+            &format!(
+                "sync_target {bg_before:?} -> {:?} (active={active}, active_changed={active_changed}, layout_changed={layout_changed}, sampled={})",
+                state.bg_color, state.bg_sampled
+            ),
+        );
     }
     // A sample taken while the window is being created, maximized or restored
     // can read the desktop / another window through DWM's animation (a dark
@@ -2239,6 +2348,16 @@ fn update_target_state(target: isize, active: bool, style: Style) {
         state.bg_cache[bg_slot(active)] = Some(state.bg_color);
     }
     let color_changed = state.bg_color != before || new_profile.is_some();
+    if state.bg_color != before {
+        lag_log(
+            "BG",
+            target,
+            &format!(
+                "focus change {before:?} -> {:?} (active={active}, from_cache={used_cache}, sampled={})",
+                state.bg_color, state.bg_sampled
+            ),
+        );
+    }
     MANAGER.with_borrow_mut(|mgr| {
         if let Some(slot) = mgr.overlays.get_mut(&target) {
             slot.active = state.active;
@@ -2416,6 +2535,186 @@ fn debug_log(line: &str) {
     }
 }
 
+/// Lag diagnostics (see `lag_log`). They only write to the log file; turn
+/// them off by setting this to `false`.
+const LAG_DIAGNOSTICS: bool = true;
+/// Longest log file kept; past this it starts over.
+const LOG_MAX_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Writes a `LAG` line, at most one per `kind` and window every 200 ms so a
+/// problem that repeats cannot flood the log. Kinds seen in the log:
+///
+/// * `EXPOSED`: the overlay was found BELOW its window: the native caption
+///   buttons are visible. The line says how long it took to be put back.
+/// * `STALE-FRAME`: the overlay still follows an older window rectangle (the
+///   window moved or resized and the overlay has not caught up yet).
+/// * `SLOW <what>`: a step on the UI thread took long enough to delay the
+///   overlay (sync, geometry, colour sampling, the mouse hook).
+/// * `BG`: the overlay's background colour changed, and which code did it.
+/// * `HOOK`: what the mouse hook did on a click.
+/// * `CLICK`: time from a maximize/restore click to the new measurement.
+fn lag_log(kind: &'static str, target: isize, message: &str) {
+    if !LAG_DIAGNOSTICS {
+        return;
+    }
+    let due = LAG_LAST.with_borrow_mut(|last| {
+        let now = Instant::now();
+        match last.get(&(kind, target)) {
+            Some(&at) if now.duration_since(at) < Duration::from_millis(200) => false,
+            _ => {
+                last.insert((kind, target), now);
+                true
+            }
+        }
+    });
+    if !due {
+        return;
+    }
+    let path = std::env::temp_dir().join("muelle_traffic_lights.log");
+    if std::fs::metadata(&path).is_ok_and(|meta| meta.len() > LOG_MAX_BYTES) {
+        let _ = std::fs::remove_file(&path);
+    }
+    debug_log(&format!("LAG {kind} {target:#x}: {message}"));
+}
+
+/// Logs `SLOW <what>` when dropped after `limit` or more.
+struct SlowGuard {
+    what: &'static str,
+    target: isize,
+    start: Instant,
+    limit: Duration,
+}
+
+impl SlowGuard {
+    fn new(what: &'static str, target: isize, limit_ms: u64) -> Self {
+        Self {
+            what,
+            target,
+            start: Instant::now(),
+            limit: Duration::from_millis(limit_ms),
+        }
+    }
+}
+
+impl Drop for SlowGuard {
+    fn drop(&mut self) {
+        let took = self.start.elapsed();
+        if LAG_DIAGNOSTICS && took >= self.limit {
+            lag_log(
+                self.what,
+                self.target,
+                &format!("took {} ms (limit {} ms)", took.as_millis(), self.limit.as_millis()),
+            );
+        }
+    }
+}
+
+/// `Some(true)` when `overlay` is above `target` in the Z-order (the native
+/// buttons are covered), `Some(false)` when it is below it.
+fn overlay_above_target(target: HWND, overlay: HWND) -> Option<bool> {
+    // SAFETY: Read-only Z-order traversal.
+    unsafe {
+        let mut cursor = GetWindow(target, GW_HWNDPREV);
+        for _ in 0..4000 {
+            let Ok(prev) = cursor else {
+                return Some(false);
+            };
+            if prev.0.is_null() {
+                return Some(false);
+            }
+            if prev == overlay {
+                return Some(true);
+            }
+            cursor = GetWindow(prev, GW_HWNDPREV);
+        }
+        None
+    }
+}
+
+/// Looks for the two things that show the native buttons: the overlay below
+/// its window, and the overlay on an old rectangle. `after` is `false` before
+/// a restack is applied and `true` right after it.
+fn diagnose_overlay(target: HWND, overlay: HWND, after: bool) {
+    if !LAG_DIAGNOSTICS {
+        return;
+    }
+    let key = target.0 as isize;
+    // SAFETY: Read-only window state queries.
+    let (shown, target_shown) = unsafe {
+        (
+            IsWindowVisible(overlay).as_bool(),
+            IsWindowVisible(target).as_bool() && !IsIconic(target).as_bool() && !is_cloaked(target),
+        )
+    };
+    if !shown || !target_shown {
+        EXPOSED_SINCE.with_borrow_mut(|since| {
+            since.remove(&key);
+        });
+        return;
+    }
+    let Some(above) = overlay_above_target(target, overlay) else {
+        return;
+    };
+    let tracked = EXPOSED_SINCE.with_borrow(|since| since.get(&key).copied());
+    match (above, tracked) {
+        (false, None) => {
+            EXPOSED_SINCE.with_borrow_mut(|since| {
+                since.insert(key, Instant::now());
+            });
+            let (foreground, class) = (tracker::foreground_window(), window_class(target));
+            lag_log(
+                "EXPOSED",
+                key,
+                &format!(
+                    "overlay is BELOW its window (native buttons visible); class={class} foreground={foreground:#x} seen_before_restack={}",
+                    !after
+                ),
+            );
+        }
+        (true, Some(since)) => {
+            EXPOSED_SINCE.with_borrow_mut(|map| {
+                map.remove(&key);
+            });
+            // Not rate limited: the length of the flash is the useful number.
+            debug_log(&format!(
+                "LAG EXPOSED {key:#x}: fixed after {} ms (from the first restack that saw it)",
+                since.elapsed().as_millis()
+            ));
+        }
+        (false, Some(since)) if after => {
+            lag_log(
+                "STILL-EXPOSED",
+                key,
+                &format!(
+                    "still below its window after the restack, {} ms so far",
+                    since.elapsed().as_millis()
+                ),
+            );
+        }
+        _ => {}
+    }
+    if !after {
+        let stale = MANAGER.with_borrow(|mgr| {
+            let state = mgr.overlays.get(&key)?;
+            let now = tracker::visible_rect(key)?;
+            (state.visible && !same_rect(now, state.frame)).then_some((state.frame, now))
+        });
+        if let Some((old, now)) = stale {
+            lag_log(
+                "STALE-FRAME",
+                key,
+                &format!(
+                    "overlay follows {old:?} but the window is {now:?} (dx={}, dy={}, dw={}, dh={})",
+                    now.left - old.left,
+                    now.top - old.top,
+                    (now.right - now.left) - (old.right - old.left),
+                    (now.bottom - now.top) - (old.bottom - old.top),
+                ),
+            );
+        }
+    }
+}
+
 fn window_scale(hwnd: HWND) -> f32 {
     // SAFETY: Read-only DPI queries.
     unsafe {
@@ -2443,6 +2742,20 @@ fn window_class(hwnd: HWND) -> String {
 }
 
 fn compute_geometry(target: isize, prev_height: Option<i32>) -> GeometryOutcome {
+    let _slow = SlowGuard::new("SLOW compute_geometry", target, 10);
+    if let Some((clicked, at)) = MAXIMIZE_CLICK.get()
+        && clicked == target
+    {
+        MAXIMIZE_CLICK.set(None);
+        lag_log(
+            "CLICK",
+            target,
+            &format!(
+                "maximize/restore click -> window re-measured after {} ms",
+                at.elapsed().as_millis()
+            ),
+        );
+    }
     let hwnd = HWND(target as *mut _);
     let Some(visible) = tracker::visible_rect(target) else {
         return GeometryOutcome::Transient;
@@ -2598,6 +2911,20 @@ thread_local! {
     /// overlay then jumped between that height and the smaller DWM one (45 <->
     /// 61 px in the log for the very same window).
     static PROBE_CACHE: RefCell<HashMap<(isize, bool, i32), i32>> = RefCell::new(HashMap::new());
+    /// When each `PROBE_CACHE` entry was measured. A measurement this young is
+    /// reused as is: the probe is ~10 `WM_NCHITTEST` round trips into the
+    /// target on the UI thread, which delayed the overlay after a maximize or
+    /// restore (the native buttons showed meanwhile), and mid-resize it
+    /// sometimes answered with a wrong height (36 px under a 60 px caption).
+    static PROBE_AT: RefCell<HashMap<(isize, bool, i32), Instant>> = RefCell::new(HashMap::new());
+    /// A big colour change seen once and waiting for a second sample to agree.
+    static PENDING_BG: RefCell<HashMap<isize, [u8; 3]>> = RefCell::new(HashMap::new());
+    /// Last `lag_log` line per (kind, window), to rate-limit the log.
+    static LAG_LAST: RefCell<HashMap<(&'static str, isize), Instant>> = RefCell::new(HashMap::new());
+    /// Windows whose overlay was last seen below them, and since when.
+    static EXPOSED_SINCE: RefCell<HashMap<isize, Instant>> = RefCell::new(HashMap::new());
+    /// The last maximize/restore click on an overlay, to time the re-measure.
+    static MAXIMIZE_CLICK: std::cell::Cell<Option<(isize, Instant)>> = const { std::cell::Cell::new(None) };
     /// Last colour logged per window, so the log shows where a wrong one came from.
     static LAST_SAMPLE: RefCell<HashMap<isize, ([u8; 3], bool)>> = RefCell::new(HashMap::new());
 }
@@ -2735,10 +3062,16 @@ fn titlebar_buttons_rect(hwnd: HWND, class: &str, visible: RECT, scale: f32) -> 
     let pad = 1;
     let top = (u.top - pad).min(visible.top + 2).max(visible.top);
     let bottom = (u.bottom + pad).min(visible.bottom);
+    // A restored Windows 11 window has a 1 px border (and rounded corner) on
+    // its top and right edges. Cover the buttons but not the border, as the
+    // fallback path does (`top_pad` / `right_pad`); flush with the frame the
+    // overlay stuck out past the window's edges (Notepad).
+    // SAFETY: Read-only maximize query.
+    let inset = i32::from(!unsafe { IsZoomed(hwnd).as_bool() });
     TitlebarQuery::Rect(RECT {
         left: (u.left - pad).max(visible.left),
-        top,
-        right: (u.right + pad).min(visible.right),
+        top: top.max(visible.top + inset),
+        right: (u.right + pad).min(visible.right - inset),
         bottom,
     })
 }
@@ -2915,10 +3248,27 @@ fn fallback_buttons_rect(
     // so apps with taller/shorter tab strips neither overhang nor expose the
     // native hover strip beneath the overlay.
     let cache_key = (target, maximized, (scale * 100.0).round() as i32);
-    let hit = probe_caption_height(hwnd, visible, scale);
+    let cached_probe = PROBE_CACHE.with_borrow(|cache| cache.get(&cache_key).copied());
+    let probe_age = PROBE_AT.with_borrow(|at| at.get(&cache_key).map(Instant::elapsed));
+    let hit = if cached_probe.is_some() && probe_age.is_some_and(|age| age < PROBE_REUSE) {
+        None
+    } else {
+        probe_caption_height(hwnd, visible, scale)
+    };
+    // A re-measure far from a recent one is a bad answer (mid-resize), not a
+    // new caption; only an old measurement gives way to such a change.
+    let hit = hit.filter(|&h| {
+        cached_probe.is_none_or(|old| {
+            (h - old).abs() <= (8.0 * scale) as i32
+                || probe_age.is_none_or(|age| age >= PROBE_DISTRUST)
+        })
+    });
     if let Some(h) = hit {
         PROBE_CACHE.with_borrow_mut(|cache| {
             cache.insert(cache_key, h);
+        });
+        PROBE_AT.with_borrow_mut(|at| {
+            at.insert(cache_key, Instant::now());
         });
     }
     let probed = hit
@@ -3255,6 +3605,7 @@ fn sample_caption_bg_with_profile(
     rect: RECT,
     allow_inside: bool,
 ) -> ([u8; 3], bool, Option<Vec<[u8; 3]>>) {
+    let _slow = SlowGuard::new("SLOW sample", target, 25);
     let result = sample_caption_bg_with_profile_inner(target, rect, allow_inside);
     let (rgb, live) = (result.0, result.1);
     let changed = LAST_SAMPLE.with_borrow_mut(|last| {
@@ -3934,6 +4285,7 @@ unsafe extern "system" fn overlay_wndproc(
                             let _ = tracker::request_minimize_window(target);
                         }
                         WindowControl::Maximize => {
+                            MAXIMIZE_CLICK.set(Some((target, Instant::now())));
                             let _ = tracker::request_toggle_maximize_window(target);
                         }
                     }
