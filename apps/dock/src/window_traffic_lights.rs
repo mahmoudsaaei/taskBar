@@ -211,6 +211,21 @@ impl Default for Style {
     }
 }
 
+/// How the overlay sat relative to its window's visible frame when it was last
+/// measured in full. The buttons are anchored to the top-right corner, so
+/// these distances stay the same while the window is resized.
+#[derive(Clone, Copy)]
+struct CachedRect {
+    right_gap: i32,
+    top_gap: i32,
+    width: i32,
+    height: i32,
+    at: Instant,
+}
+
+/// A full measurement is reused this long; after that the window is asked again.
+const GEOM_REUSE: Duration = Duration::from_secs(30);
+
 #[derive(Clone, Copy, Debug)]
 struct OverlayGeometry {
     rect: RECT,
@@ -589,6 +604,22 @@ unsafe extern "system" fn click_proc(_: HWND, _: u32, _: usize, _: u32) {
             || (GetAsyncKeyState(i32::from(VK_RBUTTON.0)) as u16 & 0x8000) != 0
     };
     let now = Instant::now();
+    let watched: Vec<(isize, HWND, Option<HWND>, Instant)> = if LAG_DIAGNOSTICS {
+        MANAGER.with_borrow(|mgr| {
+            mgr.overlays
+                .iter()
+                .filter_map(|(&target, state)| {
+                    let started = state.minimizing_at.or_else(|| {
+                        state.flight_pinned.map(|_| MINIMIZE_CLICK.get().map_or(now, |(_, at)| at))
+                    })?;
+                    Some((target, state.overlay, state.flight_pinned, started))
+                })
+                .collect()
+        })
+    } else {
+        Vec::new()
+    };
+    diagnose_minimize(&watched);
     let (run, minimizing) = MANAGER.with_borrow_mut(|mgr| {
         if down != mgr.buttons_down {
             mgr.buttons_down = down;
@@ -803,10 +834,61 @@ pub fn paint_patch_onto_image(patch: &CapturePatch, image: &mut IconImage, origi
     }
 }
 
+/// " (+N ms since the minimize click)" when `target`'s yellow button was
+/// pressed in the last 3 s, for the timeline in the log.
+fn since_minimize_click(target: isize) -> String {
+    match MINIMIZE_CLICK.get() {
+        Some((clicked, at)) if clicked == target && at.elapsed() < Duration::from_secs(3) => {
+            format!(" (+{} ms since the minimize click)", at.elapsed().as_millis())
+        }
+        _ => String::new(),
+    }
+}
+
+/// While a minimize is under way, reports the moments the native caption
+/// buttons could be seen: the overlay hidden or below what it must cover. One
+/// line per kind, 100 ms apart at most.
+fn diagnose_minimize(overlays: &[(isize, HWND, Option<HWND>, Instant)]) {
+    if !LAG_DIAGNOSTICS {
+        return;
+    }
+    for &(target, overlay, pinned, started) in overlays {
+        let hwnd = HWND(target as *mut _);
+        // SAFETY: Read-only window state queries.
+        let (overlay_shown, iconic, shown, cloaked) = unsafe {
+            (
+                IsWindowVisible(overlay).as_bool(),
+                IsIconic(hwnd).as_bool(),
+                IsWindowVisible(hwnd).as_bool(),
+                is_cloaked(hwnd),
+            )
+        };
+        let on_screen = shown && !iconic && !cloaked;
+        let ms = started.elapsed().as_millis();
+        let cover = pinned.map_or(hwnd, |flight| flight);
+        let above = overlay_above_target(cover, overlay);
+        let covering_something = pinned.is_some() || on_screen;
+        if covering_something && (!overlay_shown || above == Some(false)) {
+            lag_log(
+                "EXPOSED-MINIMIZE",
+                target,
+                &format!(
+                    "+{ms} ms into the minimize: overlay_visible={overlay_shown} above_{}={above:?} window_on_screen={on_screen} (iconic={iconic}, visible={shown}, cloaked={cloaked}) pinned={}",
+                    if pinned.is_some() { "stand_in" } else { "window" },
+                    pinned.is_some()
+                ),
+            );
+        }
+    }
+}
+
 /// Pins `target`'s live traffic-light overlay right above a genie `stand_in`
 /// / flight overlay while the DWM thumbnail is shown before takeoff.
 pub fn raise_for_flight(target: isize, flight_overlay: HWND) {
-    debug_log(&format!("raise_for_flight {target:#x} above {flight_overlay:?}"));
+    debug_log(&format!(
+        "raise_for_flight {target:#x} above {flight_overlay:?}{}",
+        since_minimize_click(target)
+    ));
     let entry = MANAGER.with_borrow_mut(|mgr| {
         if !mgr.style.enabled {
             return None;
@@ -854,7 +936,10 @@ pub fn hide_for_flight(target: isize) {
         Some(state.overlay)
     });
     if let Some(overlay) = overlay {
-        debug_log(&format!("hide_for_flight {target:#x}"));
+        debug_log(&format!(
+            "hide_for_flight {target:#x}{}",
+            since_minimize_click(target)
+        ));
         hide_hwnd(overlay);
         restack_all();
     }
@@ -1782,7 +1867,10 @@ pub fn on_minimize_start(hwnd: isize) {
             || !IsWindowVisible(target_hwnd).as_bool()
             || is_cloaked(target_hwnd)
     };
-    debug_log(&format!("minimize start {hwnd:#x} (gone={already_gone})"));
+    debug_log(&format!(
+        "minimize start {hwnd:#x} (gone={already_gone}){}",
+        since_minimize_click(hwnd)
+    ));
     let overlay_to_hide = MANAGER.with_borrow_mut(|mgr| {
         for (&other, slot) in mgr.overlays.iter_mut() {
             if other != hwnd && slot.visible {
@@ -1823,6 +1911,7 @@ pub fn on_window_destroyed(hwnd: isize) {
     PROBE_CACHE.with_borrow_mut(|cache| cache.retain(|key, _| key.0 != hwnd));
     PROBE_AT.with_borrow_mut(|at| at.retain(|key, _| key.0 != hwnd));
     PROBE_FAILED.with_borrow_mut(|failed| failed.retain(|key, _| key.0 != hwnd));
+    GEOM_CACHE.with_borrow_mut(|cache| cache.retain(|key, _| key.0 != hwnd));
     PENDING_BG.with_borrow_mut(|pending| {
         pending.remove(&hwnd);
     });
@@ -1955,7 +2044,7 @@ fn sync_target(
         mgr.overlays.get(&target).is_some_and(|s| {
             s.flight_pinned.is_some()
                 || s.minimizing_at
-                    .is_some_and(|at| at.elapsed() < MINIMIZE_GRACE)
+                    .is_some_and(|at| at.elapsed() < MINIMIZE_HIDE_TIMEOUT)
         })
     }) {
         return;
@@ -2807,13 +2896,58 @@ fn compute_geometry(target: isize, prev_height: Option<i32>) -> GeometryOutcome 
 
     // SAFETY: Read-only maximize query.
     let maximized = unsafe { IsZoomed(hwnd).as_bool() };
+    // Fast path. Asking the window for its title bar (and probing its caption
+    // buttons) is a synchronous message to an app that is busy resizing: the
+    // log showed 20-45 ms here after every maximize/restore and 30-80 ms
+    // while dragging, which is how long the overlay trailed the window and
+    // the native buttons showed. The buttons keep their distance from the
+    // top-right corner, so a recent full measurement of the same state is
+    // applied to the new frame directly.
+    let geom_key = (target, maximized, (scale * 100.0).round() as i32);
+    if let Some(cached) = GEOM_CACHE
+        .with_borrow(|cache| cache.get(&geom_key).copied())
+        .filter(|cached| cached.at.elapsed() < GEOM_REUSE)
+    {
+        let right = visible.right - cached.right_gap;
+        let top = visible.top + cached.top_gap;
+        let rect = RECT {
+            left: right - cached.width,
+            top,
+            right,
+            bottom: top + cached.height,
+        };
+        if rect.left >= visible.left && rect.bottom <= visible.bottom {
+            if prev_height != Some(cached.height) {
+                debug_log(&format!(
+                    "traffic lights: hwnd={target:#x} via=cache scale={scale:.2} maximized={maximized} \
+                     window={visible:?} overlay={rect:?} height={}",
+                    cached.height
+                ));
+            }
+            return GeometryOutcome::Ready(OverlayGeometry {
+                rect,
+                frame: visible,
+                scale,
+                maximized,
+            });
+        }
+    }
     let class = window_class(hwnd);
+    let mut cacheable = true;
     let (rect, source) = match titlebar_buttons_rect(hwnd, &class, visible, scale) {
         TitlebarQuery::Rect(rect) => (rect, "titlebar"),
         // A busy window failed to answer: keep what is on screen rather than
         // jumping to the fallback measurement and back.
         TitlebarQuery::Timeout if prev_height.is_some() => return GeometryOutcome::Transient,
-        TitlebarQuery::Timeout | TitlebarQuery::Unusable => (
+        TitlebarQuery::Timeout => {
+            // Measured without the window's answer: not worth remembering.
+            cacheable = false;
+            (
+                fallback_buttons_rect(hwnd, target, &class, visible, scale, maximized, prev_height),
+                "fallback",
+            )
+        }
+        TitlebarQuery::Unusable => (
             fallback_buttons_rect(hwnd, target, &class, visible, scale, maximized, prev_height),
             "fallback",
         ),
@@ -2831,6 +2965,20 @@ fn compute_geometry(target: isize, prev_height: Option<i32>) -> GeometryOutcome 
 
     if rect.right <= rect.left || rect.bottom <= rect.top {
         return GeometryOutcome::Transient;
+    }
+    if cacheable {
+        GEOM_CACHE.with_borrow_mut(|cache| {
+            cache.insert(
+                geom_key,
+                CachedRect {
+                    right_gap: visible.right - rect.right,
+                    top_gap: rect.top - visible.top,
+                    width: rect.right - rect.left,
+                    height: rect.bottom - rect.top,
+                    at: Instant::now(),
+                },
+            );
+        });
     }
     GeometryOutcome::Ready(OverlayGeometry {
         rect,
@@ -2959,6 +3107,12 @@ thread_local! {
     static PENDING_BG: RefCell<HashMap<isize, [u8; 3]>> = RefCell::new(HashMap::new());
     /// When the caption probe last got no answer from a window.
     static PROBE_FAILED: RefCell<HashMap<(isize, bool, i32), Instant>> = RefCell::new(HashMap::new());
+    /// Overlay rectangle of a window relative to its frame, per (window,
+    /// maximized, scale): lets a maximize/restore or a resize place the overlay
+    /// without asking the busy window anything (see `compute_geometry`).
+    static GEOM_CACHE: RefCell<HashMap<(isize, bool, i32), CachedRect>> = RefCell::new(HashMap::new());
+    /// The last minimize click on an overlay, for the timeline in the log.
+    static MINIMIZE_CLICK: std::cell::Cell<Option<(isize, Instant)>> = const { std::cell::Cell::new(None) };
     /// The last click the mouse hook pre-raised an overlay for.
     static HOOK_AT: std::cell::Cell<Option<(isize, Instant)>> = const { std::cell::Cell::new(None) };
     /// Last `lag_log` line per (kind, window), to rate-limit the log.
@@ -3688,6 +3842,31 @@ fn sample_caption_bg_with_profile_inner(
     let y_top = rect.top + 4.min(height.saturating_sub(1));
     let y_bot = rect.bottom - 1;
 
+    // 0. The bare title bar right next to the buttons is the colour the
+    //    confirming sample settles on. The bar under the native buttons is not
+    //    always the same (Chromium paints its own hover/gradient there: the log
+    //    showed [31,31,31] under the buttons against [24,24,24] beside them,
+    //    which painted the overlay one shade off until the confirming sample,
+    //    ~0.4 s later). So even with the overlay hidden, try one narrow strip
+    //    beside the buttons first; it is used only when it is uniform (no pill,
+    //    icon or tab in it).
+    if allow_inside {
+        let scale = window_scale(HWND(target as *mut _)).max(0.5);
+        let visible_left = tracker::visible_rect(target)
+            .map_or(rect.left - (240.0 * scale).round() as i32, |r| r.left + 8);
+        let end = rect.left - (3.0 * scale).round().max(2.0) as i32;
+        let start = (rect.left - (8.0 * scale).round() as i32).max(visible_left);
+        if end > start + 4
+            && let Some(rows) =
+                sample_verified_strip(target, start, end - 1, y_top, y_bot, rect.top, height)
+            && rows_are_uniform(&rows)
+        {
+            let base = median_color(&rows);
+            let clean = sanitize_row_profile(rows, base);
+            return (base, true, Some(clean));
+        }
+    }
+
     // 1. When the overlay is still hidden, ALWAYS sample directly across the
     //    native button bar itself first — no pill buttons, avatars, or badges
     //    live there, and `dominant()` cleanly ignores thin − □ × glyphs.
@@ -4340,6 +4519,10 @@ unsafe extern "system" fn overlay_wndproc(
                                     slot.minimizing_at = Some(Instant::now());
                                 }
                             });
+                            MINIMIZE_CLICK.set(Some((target, Instant::now())));
+                            if LAG_DIAGNOSTICS {
+                                debug_log(&format!("LAG minimize click on {target:#x} (timeline starts)"));
+                            }
                             let _ = tracker::request_minimize_window(target);
                         }
                         WindowControl::Maximize => {
